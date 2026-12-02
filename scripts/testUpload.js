@@ -58,7 +58,6 @@ async function testUploadEndpoint() {
       const accs = JSON.parse(raw);
       const acc = accs.find(a => a.email.toLowerCase() === proEmail.toLowerCase());
       if (acc) {
-        acc.subscription = { plan: 'starter_2_99', status: 'active', accountLimit: 1 };
         fs.writeFileSync(ACCOUNTS_FILE, JSON.stringify(accs, null, 2), 'utf8');
       }
     }

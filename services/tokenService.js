@@ -4,8 +4,8 @@ const { getOAuth2Client } = require('../config/googleAuth');
 const { getIsConnected } = require('../config/db');
 const Account = require('../models/Account');
 
-const DATA_DIR = process.env.VERCEL 
-  ? path.join('/tmp', 'data') 
+const DATA_DIR = process.env.VERCEL
+  ? path.join('/tmp', 'data')
   : path.join(__dirname, '../data');
 const ACCOUNTS_FILE = path.join(DATA_DIR, 'accounts.json');
 
@@ -17,6 +17,8 @@ try {
 } catch (e) {
   console.warn('Directory check:', e.message);
 }
+
+const cleanEmailOf = (email) => (email || '').toLowerCase().trim();
 
 /**
  * Returns the path to the accounts file for the given profileId.
@@ -38,8 +40,7 @@ function loadAccounts(profileId) {
     return [];
   }
   try {
-    const raw = fs.readFileSync(file, 'utf8');
-    return JSON.parse(raw);
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (err) {
     console.error('Error loading accounts:', err);
     return [];
@@ -55,134 +56,86 @@ function saveAccounts(accounts, profileId) {
   }
 }
 
-/**
- * Check if user is allowed to add another account based on plan limits
- */
-async function checkAccountLimit(email, profileId) {
+/** Insert or replace one account in the profile's JSON cache */
+function upsertLocalAccount(accountData, profileId) {
   const accounts = loadAccounts(profileId);
-  const existing = accounts.find(a => a.email.toLowerCase() === email.toLowerCase());
-  if (existing) {
-    return { allowed: true, count: accounts.length };
-  }
+  const idx = accounts.findIndex(a => cleanEmailOf(a.email) === accountData.email);
+  if (idx >= 0) accounts[idx] = accountData;
+  else accounts.push(accountData);
+  saveAccounts(accounts, profileId);
+}
 
-  if (getIsConnected()) {
-    try {
-      const dbAccounts = await Account.find({ profileId: profileId || null, isConnected: true }).lean();
-      if (dbAccounts.length >= 1) {
-        const hasMultiPlan = dbAccounts.some(a => a.subscription && a.subscription.accountLimit > 1);
-        if (!hasMultiPlan && dbAccounts.length >= 1) {
-          return {
-            allowed: false,
-            count: dbAccounts.length,
-            limit: 1,
-            message: 'Your plan includes 1 connected Gmail account. Please upgrade to add more sender accounts.'
-          };
-        }
-      }
-    } catch (e) {
-      console.warn('[TokenService] DB limit check error:', e.message);
-    }
-  }
+/** Converts a MongoDB Account doc into the plain shape used by the JSON cache */
+function fromDbDoc(doc) {
+  const plain = typeof doc.toObject === 'function' ? doc.toObject() : doc;
+  return {
+    id: plain.id,
+    type: plain.type || (plain.smtp && plain.smtp.pass ? 'smtp' : 'oauth'),
+    email: plain.email,
+    name: plain.name,
+    picture: plain.picture || '',
+    profileId: plain.profileId || null,
+    tokens: plain.tokens,
+    smtp: plain.smtp && plain.smtp.pass ? plain.smtp : undefined,
+    usage: plain.usage,
+    connectedAt: plain.connectedAt
+  };
+}
 
-  return { allowed: true, count: accounts.length };
+async function syncAccountToDb(accountData, extraSet = {}) {
+  if (!getIsConnected()) return;
+  try {
+    await Account.findOneAndUpdate(
+      { email: accountData.email },
+      {
+        $set: {
+          id: accountData.id,
+          type: accountData.type,
+          name: accountData.name,
+          picture: accountData.picture,
+          profileId: accountData.profileId,
+          isConnected: true,
+          connectedAt: accountData.connectedAt,
+          ...extraSet
+        },
+        $setOnInsert: { usage: { totalSentAllTime: 0, dailySentCount: 0 } }
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
+    console.log(`[MongoDB] 🟢 Account synced: ${accountData.email} (profile: ${accountData.profileId || 'global'})`);
+  } catch (dbErr) {
+    console.warn('[MongoDB] Sync account error:', dbErr.message);
+  }
 }
 
 /**
- * Save or update OAuth Google account tokens (MongoDB + JSON fallback)
+ * Save or update OAuth Google account tokens (MongoDB + JSON cache)
  */
 async function saveAccount(profile, tokens, profileId) {
-  const accounts = loadAccounts(profileId);
-  const cleanEmail = profile.email.toLowerCase().trim();
-  const existingIdx = accounts.findIndex(a => a.email.toLowerCase() === cleanEmail);
-
-  let existingAccount = null;
-  if (getIsConnected()) {
-    try {
-      existingAccount = await Account.findOne({ email: cleanEmail, profileId: profileId || null });
-      if (!existingAccount || !existingAccount.usage || (existingAccount.usage.totalSentAllTime === 0 && existingAccount.usage.dailySentCount === 0)) {
-        const fallbackAcc = await Account.findOne({ email: cleanEmail, $or: [{ 'usage.totalSentAllTime': { $gt: 0 } }, { 'usage.dailySentCount': { $gt: 0 } }] }) || await Account.findOne({ email: cleanEmail });
-        if (fallbackAcc) {
-          existingAccount = fallbackAcc;
-        }
-      }
-    } catch (e) {}
-  }
-
-  const defaultPlan = (existingAccount && existingAccount.subscription) 
-    ? existingAccount.subscription.plan 
-    : ((existingIdx >= 0 && accounts[existingIdx].subscription) ? accounts[existingIdx].subscription.plan : 'free');
-
-  const defaultStatus = (existingAccount && existingAccount.subscription) 
-    ? existingAccount.subscription.status 
-    : ((existingIdx >= 0 && accounts[existingIdx].subscription) ? accounts[existingIdx].subscription.status : 'trial');
+  const cleanEmail = cleanEmailOf(profile.email);
+  const existing = await getAccountAsync(cleanEmail, profileId);
 
   const accountData = {
-    id: profile.id || Date.now().toString(),
+    id: profile.id || (existing && existing.id) || Date.now().toString(),
     type: 'oauth',
     email: cleanEmail,
-    name: profile.name || profile.email.split('@')[0],
-    picture: profile.picture || '',
+    name: profile.name || (existing && existing.name) || cleanEmail.split('@')[0],
+    picture: profile.picture || (existing && existing.picture) || '',
     profileId: profileId || null,
     tokens: {
       access_token: tokens.access_token,
-      refresh_token: tokens.refresh_token || (existingIdx !== -1 && accounts[existingIdx].tokens ? accounts[existingIdx].tokens.refresh_token : null),
+      // Google only returns refresh_token on first consent — keep the old one otherwise
+      refresh_token: tokens.refresh_token || (existing && existing.tokens ? existing.tokens.refresh_token : null),
       expiry_date: tokens.expiry_date,
       token_type: tokens.token_type,
       scope: tokens.scope
     },
-    subscription: {
-      plan: defaultPlan,
-      status: defaultStatus,
-      accountLimit: 1
-    },
-    usage: {
-      dailySentCount: (existingAccount && existingAccount.usage) ? (existingAccount.usage.dailySentCount || 0) : 0,
-      lastSentDate: (existingAccount && existingAccount.usage && existingAccount.usage.lastSentDate) ? existingAccount.usage.lastSentDate : new Date().toISOString().split('T')[0],
-      dailyLimit: defaultPlan === 'starter_1_99' ? 2000 : 25,
-      totalSentAllTime: (existingAccount && existingAccount.usage) ? (existingAccount.usage.totalSentAllTime || 0) : 0,
-      proSentCount: (existingAccount && existingAccount.usage) ? (existingAccount.usage.proSentCount || 0) : 0,
-      proLimit: 2000
-    },
-    connectedAt: new Date().toISOString()
+    usage: (existing && existing.usage) || { totalSentAllTime: 0 },
+    connectedAt: (existing && existing.connectedAt) || new Date().toISOString()
   };
 
-  if (existingIdx >= 0) {
-    accounts[existingIdx] = accountData;
-  } else {
-    accounts.push(accountData);
-  }
-
-  saveAccounts(accounts, profileId);
-
-  // Sync to MongoDB
-  if (getIsConnected()) {
-    try {
-      await Account.findOneAndUpdate(
-        { email: accountData.email },
-        { 
-          $set: {
-            id: accountData.id,
-            type: accountData.type,
-            name: accountData.name,
-            picture: accountData.picture,
-            profileId: accountData.profileId,
-            isConnected: true,
-            tokens: accountData.tokens,
-            connectedAt: accountData.connectedAt
-          },
-          $setOnInsert: {
-            subscription: accountData.subscription,
-            usage: accountData.usage
-          }
-        },
-        { upsert: true, returnDocument: 'after' }
-      );
-      console.log(`[MongoDB] 🟢 Account synced: ${accountData.email} (profile: ${profileId || 'global'})`);
-    } catch (dbErr) {
-      console.warn('[MongoDB] Sync account error:', dbErr.message);
-    }
-  }
-
+  upsertLocalAccount(accountData, profileId);
+  await syncAccountToDb(accountData, { tokens: accountData.tokens, smtp: {} });
   return accountData;
 }
 
@@ -190,31 +143,10 @@ async function saveAccount(profile, tokens, profileId) {
  * Save manual business Gmail / Custom SMTP (using Password / App Password)
  */
 async function saveManualAccount({ email, name, appPassword, host, port, secure, profileId }) {
-  const accounts = loadAccounts(profileId);
-  const cleanEmail = email.toLowerCase().trim();
+  const cleanEmail = cleanEmailOf(email);
   const cleanPass = appPassword ? appPassword.replace(/\s+/g, '').trim() : '';
-  const existingIdx = accounts.findIndex(a => a.email.toLowerCase() === cleanEmail);
-
-  let existingAccount = null;
-  if (getIsConnected()) {
-    try {
-      existingAccount = await Account.findOne({ email: cleanEmail, profileId: profileId || null });
-      if (!existingAccount || !existingAccount.usage || (existingAccount.usage.totalSentAllTime === 0 && existingAccount.usage.dailySentCount === 0)) {
-        const fallbackAcc = await Account.findOne({ email: cleanEmail, $or: [{ 'usage.totalSentAllTime': { $gt: 0 } }, { 'usage.dailySentCount': { $gt: 0 } }] }) || await Account.findOne({ email: cleanEmail });
-        if (fallbackAcc) {
-          existingAccount = fallbackAcc;
-        }
-      }
-    } catch (e) {}
-  }
-
-  const defaultPlan = (existingAccount && existingAccount.subscription) 
-    ? existingAccount.subscription.plan 
-    : ((existingIdx >= 0 && accounts[existingIdx].subscription) ? accounts[existingIdx].subscription.plan : 'free');
-
-  const defaultStatus = (existingAccount && existingAccount.subscription) 
-    ? existingAccount.subscription.status 
-    : ((existingIdx >= 0 && accounts[existingIdx].subscription) ? accounts[existingIdx].subscription.status : 'trial');
+  const existing = await getAccountAsync(cleanEmail, profileId);
+  const smtpPort = port ? parseInt(port, 10) : 465;
 
   const accountData = {
     id: 'manual_' + Date.now().toString(),
@@ -225,140 +157,147 @@ async function saveManualAccount({ email, name, appPassword, host, port, secure,
     profileId: profileId || null,
     smtp: {
       host: host ? host.trim() : 'smtp.gmail.com',
-      port: port ? parseInt(port, 10) : 465,
-      secure: secure !== undefined ? Boolean(secure) : (parseInt(port || 465, 10) === 465),
+      port: smtpPort,
+      secure: secure !== undefined ? Boolean(secure) : smtpPort === 465,
       user: cleanEmail,
       pass: cleanPass
     },
-    subscription: {
-      plan: defaultPlan,
-      status: defaultStatus,
-      accountLimit: 1
-    },
-    usage: {
-      dailySentCount: (existingAccount && existingAccount.usage) ? existingAccount.usage.dailySentCount : 0,
-      lastSentDate: new Date().toISOString().split('T')[0],
-      dailyLimit: defaultPlan === 'starter_1_99' ? 2000 : 25,
-      totalSentAllTime: (existingAccount && existingAccount.usage) ? (existingAccount.usage.totalSentAllTime || 0) : 0,
-      proSentCount: (existingAccount && existingAccount.usage) ? (existingAccount.usage.proSentCount || 0) : 0,
-      proLimit: 2000
-    },
+    usage: (existing && existing.usage) || { totalSentAllTime: 0 },
     connectedAt: new Date().toISOString()
   };
 
-  if (existingIdx >= 0) {
-    accounts[existingIdx] = accountData;
-  } else {
-    accounts.push(accountData);
-  }
-
-  saveAccounts(accounts, profileId);
-
-  // Sync to MongoDB
-  if (getIsConnected()) {
-    try {
-      await Account.findOneAndUpdate(
-        { email: accountData.email },
-        { 
-          $set: {
-            id: accountData.id,
-            type: accountData.type,
-            name: accountData.name,
-            profileId: accountData.profileId,
-            isConnected: true,
-            smtp: accountData.smtp,
-            connectedAt: accountData.connectedAt
-          },
-          $setOnInsert: {
-            subscription: accountData.subscription,
-            usage: accountData.usage
-          }
-        },
-        { upsert: true, returnDocument: 'after' }
-      );
-      console.log(`[MongoDB] 🟢 Manual Account synced: ${accountData.email} (profile: ${profileId || 'global'})`);
-    } catch (dbErr) {
-      console.warn('[MongoDB] Sync manual account error:', dbErr.message);
-    }
-  }
-
+  upsertLocalAccount(accountData, profileId);
+  await syncAccountToDb(accountData, { smtp: accountData.smtp, tokens: {} });
   return accountData;
 }
 
-/**
- * List all connected accounts for a specific profileId
- */
-function listAccounts(profileId) {
-  const accounts = loadAccounts(profileId);
-  return accounts.map(a => ({
+function toPublicAccount(a) {
+  return {
     id: a.id,
     type: a.type || (a.smtp ? 'smtp' : 'oauth'),
     email: a.email,
     name: a.name,
     picture: a.picture,
-    subscription: a.subscription || { plan: 'free', status: 'trial', accountLimit: 1 },
+    totalSent: (a.usage && a.usage.totalSentAllTime) || 0,
     connectedAt: a.connectedAt
-  }));
+  };
 }
 
 /**
- * Get account by email, scoped to profileId
+ * List all connected accounts for a profileId (JSON cache, sync)
+ */
+function listAccounts(profileId) {
+  return loadAccounts(profileId).map(toPublicAccount);
+}
+
+/**
+ * List accounts for a profile, merging the JSON cache with MongoDB.
+ * The JSON cache can be wiped on server restarts (Render / Vercel), MongoDB is the source of truth.
+ */
+async function listAccountsAsync(profileId) {
+  const local = loadAccounts(profileId);
+  if (getIsConnected() && profileId) {
+    try {
+      const dbAccounts = await Account.find({ profileId, isConnected: true }).lean();
+      let changed = false;
+      for (const doc of dbAccounts) {
+        if (!local.some(a => cleanEmailOf(a.email) === doc.email)) {
+          local.push(fromDbDoc(doc));
+          changed = true;
+        }
+      }
+      if (changed) saveAccounts(local, profileId);
+    } catch (e) {
+      console.warn('[TokenService] DB list error:', e.message);
+    }
+  }
+  return local.map(toPublicAccount);
+}
+
+/**
+ * Get account by email from the JSON cache, scoped to profileId (sync)
  */
 function getAccount(email, profileId) {
-  const cleanEmail = (email || '').toLowerCase().trim();
-  const accounts = loadAccounts(profileId);
-  return accounts.find(a => a.email.toLowerCase() === cleanEmail);
+  const cleanEmail = cleanEmailOf(email);
+  return loadAccounts(profileId).find(a => cleanEmailOf(a.email) === cleanEmail);
+}
+
+/**
+ * Get account by email, scoped to profileId — falls back to MongoDB and re-caches locally
+ */
+async function getAccountAsync(email, profileId) {
+  const local = getAccount(email, profileId);
+  if (local) return local;
+
+  if (getIsConnected()) {
+    try {
+      const doc = await Account.findOne({ email: cleanEmailOf(email), profileId: profileId || null, isConnected: true }).lean();
+      if (doc) {
+        const account = fromDbDoc(doc);
+        upsertLocalAccount(account, profileId);
+        return account;
+      }
+    } catch (e) {
+      console.warn('[TokenService] DB account lookup error:', e.message);
+    }
+  }
+  return null;
 }
 
 /**
  * Delete account by email, scoped to profileId
  */
 async function deleteAccount(email, profileId) {
-  const cleanEmail = (email || '').toLowerCase().trim();
+  const cleanEmail = cleanEmailOf(email);
   let accounts = loadAccounts(profileId);
   const before = accounts.length;
-  accounts = accounts.filter(a => a.email.toLowerCase() !== cleanEmail);
+  accounts = accounts.filter(a => cleanEmailOf(a.email) !== cleanEmail);
   saveAccounts(accounts, profileId);
 
+  let dbRemoved = false;
   if (getIsConnected()) {
     try {
-      await Account.updateOne(
+      const r = await Account.updateOne(
         { email: cleanEmail, profileId: profileId || null },
-        { $set: { isConnected: false, tokens: {} } }
+        { $set: { isConnected: false, tokens: {}, smtp: {} } }
       );
+      dbRemoved = r.modifiedCount > 0;
       console.log(`[MongoDB] 🗑️ Disconnected account in DB: ${cleanEmail} (profile: ${profileId || 'global'})`);
     } catch (e) {
       console.warn('[MongoDB] Delete error:', e.message);
     }
   }
 
-  return accounts.length < before;
+  return accounts.length < before || dbRemoved;
 }
 
 /**
  * Get authorized OAuth2Client for a specific sender email (OAuth only)
  */
 async function getAuthenticatedClient(email, profileId) {
-  const account = getAccount(email, profileId);
+  const account = await getAccountAsync(email, profileId);
 
   if (!account) {
     throw new Error(`Account ${email} is not connected.`);
   }
 
-  if (account.type === 'smtp' || !account.tokens) {
-    throw new Error(`Account ${email} is configured with App Password (SMTP), not OAuth.`);
+  if (account.type === 'smtp' || !account.tokens || !account.tokens.access_token) {
+    throw new Error(`Account ${email} has no Google OAuth tokens. Please reconnect it.`);
   }
 
   const oauth2Client = getOAuth2Client();
   oauth2Client.setCredentials(account.tokens);
 
   oauth2Client.on('tokens', async (newTokens) => {
-    if (newTokens.refresh_token) {
-      account.tokens.refresh_token = newTokens.refresh_token;
-    }
-    account.tokens.access_token = newTokens.access_token;
-    account.tokens.expiry_date = newTokens.expiry_date;
-    await saveAccount({ email: account.email, name: account.name, picture: account.picture, id: account.id }, account.tokens);
+    const merged = {
+      ...account.tokens,
+      access_token: newTokens.access_token,
+      expiry_date: newTokens.expiry_date
+    };
+    if (newTokens.refresh_token) merged.refresh_token = newTokens.refresh_token;
+    account.tokens = merged;
+    // Keep the refreshed token in the SAME profile (previously it was saved to the global file)
+    await saveAccount({ email: account.email, name: account.name, picture: account.picture, id: account.id }, merged, profileId);
     console.log(`[TokenService] Access token refreshed for ${account.email}`);
   });
 
@@ -366,174 +305,50 @@ async function getAuthenticatedClient(email, profileId) {
 }
 
 /**
- * Get quota usage for an email (Pro: 2000 total email quota; Free: 25 lifetime emails)
+ * Usage stats — SendEO is now completely free & unlimited, this is informational only.
  */
-async function getDailyUsage(email, profileId) {
-  const cleanEmail = (email || '').toLowerCase().trim();
-  const todayStr = new Date().toISOString().split('T')[0];
+async function getUsageStats(email, profileId) {
+  const cleanEmail = cleanEmailOf(email);
+  let totalSent = 0;
 
   if (getIsConnected()) {
     try {
-      let dbAcc = await Account.findOne({ email: cleanEmail, profileId: profileId || null });
-      if (!dbAcc || !dbAcc.usage || (dbAcc.usage.totalSentAllTime === 0 && dbAcc.usage.dailySentCount === 0 && (dbAcc.usage.proSentCount === undefined || dbAcc.usage.proSentCount === 0))) {
-        const fallbackAcc = await Account.findOne({ email: cleanEmail, $or: [{ 'usage.totalSentAllTime': { $gt: 0 } }, { 'usage.proSentCount': { $gt: 0 } }, { 'usage.dailySentCount': { $gt: 0 } }] }) || await Account.findOne({ email: cleanEmail });
-        if (fallbackAcc) {
-          dbAcc = fallbackAcc;
-        }
-      }
-      if (dbAcc) {
-        const isPlanPro = dbAcc.subscription && (dbAcc.subscription.plan === 'starter_2_99' || dbAcc.subscription.plan === 'starter_1_99' || dbAcc.subscription.plan === 'pro');
-        const proLimit = (dbAcc.usage && dbAcc.usage.proLimit) || 2000;
-        const proSent = (dbAcc.usage && dbAcc.usage.proSentCount !== undefined) ? dbAcc.usage.proSentCount : 0;
-        const totalSent = (dbAcc.usage && dbAcc.usage.totalSentAllTime !== undefined) ? dbAcc.usage.totalSentAllTime : 0;
-
-        if (isPlanPro) {
-          const isLimitEnded = proSent >= proLimit;
-          const isPro = dbAcc.subscription.status === 'active' && !isLimitEnded;
-          const currentStatus = isLimitEnded ? 'expired' : dbAcc.subscription.status;
-
-          // If limit just ended in DB, sync status
-          if (isLimitEnded && dbAcc.subscription.status === 'active') {
-            await Account.updateOne({ email: cleanEmail }, { $set: { 'subscription.status': 'expired' } }).catch(() => {});
-          }
-
-          return {
-            isPro,
-            isLimitEnded,
-            sentToday: proSent,
-            sent: proSent,
-            limit: proLimit,
-            remaining: Math.max(0, proLimit - proSent),
-            plan: dbAcc.subscription.plan,
-            status: currentStatus,
-            expiryDate: dbAcc.subscription.currentPeriodEnd || dbAcc.subscription.trialEndsAt || null
-          };
-        }
-
-        // Free Plan
-        const freeLimit = 25;
-        return {
-          isPro: false,
-          isLimitEnded: totalSent >= freeLimit,
-          sentToday: totalSent,
-          sent: totalSent,
-          limit: freeLimit,
-          remaining: Math.max(0, freeLimit - totalSent),
-          plan: dbAcc.subscription ? dbAcc.subscription.plan : 'free',
-          status: dbAcc.subscription ? dbAcc.subscription.status : 'trial',
-          expiryDate: dbAcc.subscription ? (dbAcc.subscription.currentPeriodEnd || dbAcc.subscription.trialEndsAt) : null
-        };
-      }
+      const dbAcc = await Account.findOne({ email: cleanEmail }).lean();
+      if (dbAcc && dbAcc.usage) totalSent = dbAcc.usage.totalSentAllTime || 0;
     } catch (e) {
-      console.warn('[getDailyUsage] DB query error:', e.message);
+      console.warn('[getUsageStats] DB query error:', e.message);
     }
+  } else {
+    const localAcc = getAccount(cleanEmail, profileId);
+    if (localAcc && localAcc.usage) totalSent = localAcc.usage.totalSentAllTime || 0;
   }
 
-  // Local JSON fallback
-  const localAcc = getAccount(cleanEmail, profileId);
-  const isPlanPro = localAcc && localAcc.subscription && (localAcc.subscription.plan === 'starter_2_99' || localAcc.subscription.plan === 'starter_1_99' || localAcc.subscription.plan === 'pro');
-  const proLimit = (localAcc && localAcc.usage && localAcc.usage.proLimit) || 2000;
-  const proSent = (localAcc && localAcc.usage && localAcc.usage.proSentCount !== undefined) ? localAcc.usage.proSentCount : 0;
-  const totalSent = (localAcc && localAcc.usage && localAcc.usage.totalSentAllTime !== undefined) ? localAcc.usage.totalSentAllTime : 0;
-
-  if (isPlanPro) {
-    const isLimitEnded = proSent >= proLimit;
-    const isPro = localAcc.subscription.status === 'active' && !isLimitEnded;
-    const currentStatus = isLimitEnded ? 'expired' : localAcc.subscription.status;
-
-    return {
-      isPro,
-      isLimitEnded,
-      sentToday: proSent,
-      sent: proSent,
-      limit: proLimit,
-      remaining: Math.max(0, proLimit - proSent),
-      plan: localAcc.subscription.plan,
-      status: currentStatus,
-      expiryDate: localAcc.subscription.currentPeriodEnd || localAcc.subscription.trialEndsAt || null
-    };
-  }
-
-  const freeLimit = 25;
-  return {
-    isPro: false,
-    isLimitEnded: totalSent >= freeLimit,
-    sentToday: totalSent,
-    sent: totalSent,
-    limit: freeLimit,
-    remaining: Math.max(0, freeLimit - totalSent),
-    plan: localAcc && localAcc.subscription ? localAcc.subscription.plan : 'free',
-    status: localAcc && localAcc.subscription ? localAcc.subscription.status : 'trial',
-    expiryDate: localAcc && localAcc.subscription ? (localAcc.subscription.currentPeriodEnd || localAcc.subscription.trialEndsAt) : null
-  };
+  return { email: cleanEmail, totalSent, unlimited: true };
 }
 
 /**
- * Increment sent count in both MongoDB and local accounts.json
+ * Increment sent counter (stats only) in both MongoDB and the local JSON cache
  */
-async function incrementDailySent(email, profileId) {
-  const cleanEmail = (email || '').toLowerCase().trim();
+async function incrementSentCount(email, profileId) {
+  const cleanEmail = cleanEmailOf(email);
   const todayStr = new Date().toISOString().split('T')[0];
 
-  // 1. Update local accounts.json
   const accounts = loadAccounts(profileId);
-  const acc = accounts.find(a => a.email.toLowerCase() === cleanEmail);
+  const acc = accounts.find(a => cleanEmailOf(a.email) === cleanEmail);
   if (acc) {
-    if (!acc.usage) {
-      acc.usage = {
-        dailySentCount: 0,
-        lastSentDate: todayStr,
-        dailyLimit: 2000,
-        totalSentAllTime: 0,
-        proSentCount: 0,
-        proLimit: 2000
-      };
-    }
-    acc.usage.dailySentCount = (acc.usage.dailySentCount || 0) + 1;
-    acc.usage.lastSentDate = todayStr;
+    acc.usage = acc.usage || {};
     acc.usage.totalSentAllTime = (acc.usage.totalSentAllTime || 0) + 1;
-
-    const isProPlan = acc.subscription && (acc.subscription.plan === 'starter_2_99' || acc.subscription.plan === 'starter_1_99' || acc.subscription.plan === 'pro');
-    if (isProPlan) {
-      acc.usage.proSentCount = (acc.usage.proSentCount || 0) + 1;
-      const proLimit = acc.usage.proLimit || 2000;
-      if (acc.usage.proSentCount >= proLimit) {
-        acc.subscription.status = 'expired';
-      }
-    }
+    acc.usage.lastSentDate = todayStr;
     saveAccounts(accounts, profileId);
   }
 
-  // 2. Update MongoDB
   if (getIsConnected()) {
     try {
-      const dbAcc = await Account.findOne({ email: cleanEmail, profileId: profileId || null });
-      if (dbAcc) {
-        if (!dbAcc.usage) {
-          dbAcc.usage = {
-            dailySentCount: 1,
-            lastSentDate: todayStr,
-            dailyLimit: 2000,
-            totalSentAllTime: 1,
-            proSentCount: 0,
-            proLimit: 2000
-          };
-        } else {
-          dbAcc.usage.dailySentCount = (dbAcc.usage.dailySentCount || 0) + 1;
-          dbAcc.usage.lastSentDate = todayStr;
-          dbAcc.usage.totalSentAllTime = (dbAcc.usage.totalSentAllTime || 0) + 1;
-        }
-
-        const isProPlan = dbAcc.subscription && (dbAcc.subscription.plan === 'starter_2_99' || dbAcc.subscription.plan === 'starter_1_99' || dbAcc.subscription.plan === 'pro');
-        if (isProPlan) {
-          dbAcc.usage.proSentCount = (dbAcc.usage.proSentCount || 0) + 1;
-          const proLimit = dbAcc.usage.proLimit || 2000;
-          if (dbAcc.usage.proSentCount >= proLimit) {
-            dbAcc.subscription.status = 'expired';
-          }
-        }
-        await dbAcc.save();
-      }
+      // Atomic increment — no read-modify-write race
+      await Account.updateOne(
+        { email: cleanEmail },
+        { $inc: { 'usage.totalSentAllTime': 1 }, $set: { 'usage.lastSentDate': todayStr } }
+      );
     } catch (err) {
       console.warn('[TokenService] DB increment usage error:', err.message);
     }
@@ -541,13 +356,14 @@ async function incrementDailySent(email, profileId) {
 }
 
 module.exports = {
-  checkAccountLimit,
   saveAccount,
   saveManualAccount,
   listAccounts,
+  listAccountsAsync,
   getAccount,
+  getAccountAsync,
   deleteAccount,
   getAuthenticatedClient,
-  getDailyUsage,
-  incrementDailySent
+  getUsageStats,
+  incrementSentCount
 };

@@ -20,8 +20,10 @@ function createTransporter(options) {
       user: user ? user.trim() : '',
       pass: pass ? pass.replace(/\s+/g, '').trim() : ''
     },
+    // Certificates are verified (previously disabled), so passwords cannot be intercepted.
+    // Escape hatch for private SMTP servers with self-signed certs: SMTP_ALLOW_SELF_SIGNED=true
     tls: {
-      rejectUnauthorized: false
+      rejectUnauthorized: process.env.SMTP_ALLOW_SELF_SIGNED !== 'true'
     }
   });
 }
@@ -47,7 +49,7 @@ async function sendSmtpEmail({ fromName, fromEmail, pass, host, port, secure, to
     pass
   });
 
-  const senderHeader = fromName ? `"${fromName}" <${fromEmail}>` : fromEmail;
+  const senderHeader = fromName ? { name: fromName, address: fromEmail } : fromEmail;
 
   const mailAttachments = (attachments || []).map(att => {
     if (att.buffer) {

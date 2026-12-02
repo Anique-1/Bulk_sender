@@ -13,8 +13,15 @@ const legalRoutes = require('./routes/legalRoutes');
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Connect to MongoDB
-connectDB();
+// Connect to MongoDB (awaited before serving requests — see bottom of file)
+const dbReady = connectDB();
+
+// Make sure no request is handled before the DB connection attempt has finished,
+// otherwise early requests silently fall back to local JSON storage.
+app.use(async (req, res, next) => {
+  try { await dbReady; } catch (e) { /* connectDB never throws */ }
+  next();
+});
 
 // Enable CORS for all Chrome Extension origins & localhost
 app.use(cors({
@@ -60,16 +67,11 @@ app.get('/', (req, res) => {
     cloudinary: {
       configured: isCloudinaryConfigured()
     },
-    subscription: {
-      lemonSqueezyReady: Boolean(process.env.LEMONSQUEEZY_CHECKOUT_URL || process.env.LEMONSQUEEZY_WEBHOOK_SECRET),
-      defaultPlan: 'Starter Pro ($2.99 / 2,000 Emails)'
-    },
+    pricing: 'Free & unlimited for everyone',
     endpoints: {
       authUrl: '/api/auth/google/url',
       accounts: '/api/auth/accounts',
       upload: '/api/upload',
-      plans: '/api/subscription/plans',
-      subscriptionStatus: '/api/subscription/status/:email',
       startCampaign: '/api/campaign/start',
       streamCampaign: '/api/campaign/stream/:jobId',
       campaignHistory: '/api/campaign/history'
@@ -84,15 +86,15 @@ app.use((err, req, res, next) => {
 });
 
 if (!process.env.VERCEL) {
-  app.listen(PORT, () => {
+  dbReady.then(() => app.listen(PORT, () => {
     console.log(`===============================================`);
     console.log(`🚀 SendEO Backend Server running on port ${PORT}`);
     console.log(`👉 Health Check: http://localhost:${PORT}/`);
     console.log(`👉 MongoDB: ${getIsConnected() ? 'Connected' : 'JSON Fallback'}`);
     console.log(`👉 Cloudinary: ${isCloudinaryConfigured() ? 'Ready' : 'Pending Env Credentials'}`);
-    console.log(`👉 Checkout: https://muhammadanique.gumroad.com/l/wlgzrc?wanted=true`);
+    console.log(`👉 Pricing: Free & unlimited`);
     console.log(`===============================================`);
-  });
+  }));
 }
 
 module.exports = app;

@@ -12,6 +12,7 @@ const CampaignLogSchema = new mongoose.Schema({
 const CampaignSchema = new mongoose.Schema({
   jobId: { type: String, required: true, unique: true },
   senderEmail: { type: String, required: true, lowercase: true },
+  profileId: { type: String, default: null, index: true },
   subjectTemplate: { type: String, required: true },
   bodyTemplate: { type: String, required: true },
   attachments: [{
@@ -28,8 +29,7 @@ const CampaignSchema = new mongoose.Schema({
     enum: ['pending', 'running', 'paused', 'stopped', 'completed'],
     default: 'pending'
   },
-  delayMin: { type: Number, default: 3 },
-  delayMax: { type: Number, default: 7 },
+  error: { type: String, default: null },
   logs: [CampaignLogSchema],
   startedAt: { type: Date, default: Date.now },
   completedAt: { type: Date }

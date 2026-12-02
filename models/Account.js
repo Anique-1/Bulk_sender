@@ -1,14 +1,14 @@
 const mongoose = require('mongoose');
 
 const AccountSchema = new mongoose.Schema({
-  id: { type: String, required: true, unique: true },
+  id: { type: String, required: true },
   email: { type: String, required: true, unique: true, lowercase: true, trim: true },
   name: { type: String, default: '' },
   picture: { type: String, default: '' },
-  profileId: { type: String, default: null },
+  profileId: { type: String, default: null, index: true },
   isConnected: { type: Boolean, default: true },
   type: { type: String, enum: ['oauth', 'smtp'], default: 'oauth' },
-  
+
   // OAuth Tokens
   tokens: {
     access_token: { type: String },
@@ -27,33 +27,14 @@ const AccountSchema = new mongoose.Schema({
     pass: { type: String }
   },
 
-  // Subscription & $2.99 Plan Details
-  subscription: {
-    plan: { type: String, enum: ['free', 'starter_2_99', 'starter_1_99', 'pro', 'lifetime'], default: 'free' },
-    status: { type: String, enum: ['active', 'inactive', 'trial', 'cancelled', 'expired'], default: 'trial' },
-    accountLimit: { type: Number, default: 1 }, // 1 Gmail account per $2.99 license
-    lemonSqueezyCustomerId: { type: String, default: null },
-    lemonSqueezySubscriptionId: { type: String, default: null },
-    licenseKey: { type: String, default: null },
-    currentPeriodEnd: { type: Date, default: null },
-    trialEndsAt: { 
-      type: Date, 
-      default: () => new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) // 7 days free trial
-    }
-  },
-
-  // Usage Quota & Stats
+  // Usage stats (informational only — SendEO is free & unlimited)
   usage: {
-    dailySentCount: { type: Number, default: 0 },
-    lastSentDate: { type: String, default: () => new Date().toISOString().split('T')[0] },
-    dailyLimit: { type: Number, default: 25 }, // Free Trial: 25, Starter Pro: 2000
     totalSentAllTime: { type: Number, default: 0 },
-    proSentCount: { type: Number, default: 0 }, // Emails sent under current 2,000 Pro package
-    proLimit: { type: Number, default: 2000 }    // Pro quota limit: 2,000 emails per upgrade
+    dailySentCount: { type: Number, default: 0 },
+    lastSentDate: { type: String, default: null }
   },
 
-  connectedAt: { type: Date, default: Date.now },
-  updatedAt: { type: Date, default: Date.now }
+  connectedAt: { type: Date, default: Date.now }
 }, {
   timestamps: true
 });

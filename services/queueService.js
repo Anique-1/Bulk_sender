@@ -1,32 +1,46 @@
 const { EventEmitter } = require('events');
 const { v4: uuidv4 } = require('uuid');
-const { sendGmailMessage } = require('./gmailService');
-const { getDailyUsage, incrementDailySent } = require('./tokenService');
+const { sendGmailMessage, prepareAttachments } = require('./gmailService');
+const { incrementSentCount } = require('./tokenService');
 const { getIsConnected } = require('../config/db');
 const Campaign = require('../models/Campaign');
-const Account = require('../models/Account');
+
+const DELAY_MS = 3000;                 // Safe 3s interval between emails
+const JOB_RETENTION_MS = 6 * 60 * 60 * 1000; // Finished jobs stay in memory for 6h
+
+const sleep = (ms) => new Promise(res => setTimeout(res, ms));
 
 class CampaignQueueService extends EventEmitter {
   constructor() {
     super();
-    this.jobs = new Map(); // jobId -> Job details & state
+    this.jobs = new Map();       // jobId -> Job details & state
     this.sseClients = new Map(); // jobId -> Set of Express response objects
   }
 
   /**
-   * Helper: Replace template variables like {{name}} or {{company}}
+   * Replace template variables like {{name}} or {{company}}
    */
-  replacePlaceholders(template, data) {
+  replacePlaceholders(template, data, escapeHtml = false) {
     if (!template) return '';
-    return template.replace(/\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}/gi, (match, key) => {
+    return template.replace(/\{\{\s*([a-zA-Z0-9_ -]+?)\s*\}\}/gi, (match, key) => {
       const matchingKey = Object.keys(data).find(
         k => k.trim().toLowerCase() === key.trim().toLowerCase()
       );
       if (matchingKey && data[matchingKey] !== undefined && data[matchingKey] !== null) {
-        return data[matchingKey];
+        const value = String(data[matchingKey]);
+        // CSV values are plain text: escape them when inserted into the HTML body
+        return escapeHtml
+          ? value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+          : value;
       }
       return match;
     });
+  }
+
+  persist(jobId, update) {
+    if (!getIsConnected()) return;
+    Campaign.updateOne({ jobId }, update)
+      .catch(e => console.warn('[QueueService] DB update warn:', e.message));
   }
 
   /**
@@ -34,20 +48,29 @@ class CampaignQueueService extends EventEmitter {
    */
   createCampaign({ senderEmail, recipients, subjectTemplate, bodyTemplate, attachments = [], profileId }) {
     const jobId = uuidv4();
-    const FIXED_DELAY_MS = 3000; // Fixed 3 second delay between emails
-    
-    // Normalize recipients
-    const normalizedRecipients = recipients.map((r, index) => {
+
+    const seen = new Set();
+    const normalizedRecipients = recipients.map((r) => {
       if (typeof r === 'string') {
-        return { email: r.trim(), name: r.split('@')[0], index };
+        const email = r.trim();
+        return { email, name: email.split('@')[0] };
       }
+      const email = String(r.email || r.Email || r.EMAIL || '').trim();
       return {
         ...r,
-        email: (r.email || r.Email || r.EMAIL || '').trim(),
-        name: r.name || r.Name || r.NAME || (r.email ? r.email.split('@')[0] : ''),
-        index
+        email,
+        name: r.name || r.Name || r.NAME || (email ? email.split('@')[0] : '')
       };
-    }).filter(r => r.email && r.email.includes('@'));
+    })
+      // valid, single-line address, de-duplicated
+      .filter(r => /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(r.email))
+      .filter(r => {
+        const key = r.email.toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .map((r, index) => ({ ...r, index }));
 
     console.log(`[QueueService] Creating campaign: ${normalizedRecipients.length} recipients, sender: ${senderEmail}`);
 
@@ -58,12 +81,15 @@ class CampaignQueueService extends EventEmitter {
       sent: 0,
       failed: 0,
       status: 'pending',
+      isLoopRunning: false,
+      error: null,
       recipients: normalizedRecipients,
       subjectTemplate,
       bodyTemplate,
       attachments: Array.isArray(attachments) ? attachments : [],
+      preparedAttachments: null,
       profileId: profileId || null,
-      delayMs: FIXED_DELAY_MS,
+      delayMs: DELAY_MS,
       currentIndex: 0,
       logs: [],
       createdAt: new Date().toISOString()
@@ -72,53 +98,60 @@ class CampaignQueueService extends EventEmitter {
     this.jobs.set(jobId, job);
     this.sseClients.set(jobId, new Set());
 
-    // Save initial campaign record to MongoDB
     if (getIsConnected()) {
       Campaign.create({
         jobId,
         senderEmail,
+        profileId: job.profileId,
         subjectTemplate,
         bodyTemplate,
-        attachments: job.attachments,
+        attachments: job.attachments.map(a => ({
+          url: a.secureUrl || a.url,
+          filename: a.filename,
+          resourceType: a.resourceType,
+          size: a.bytes
+        })),
         totalRecipients: job.total,
-        status: 'pending',
-        delayMs: 3000
+        status: 'pending'
       }).catch(err => console.warn('[QueueService] DB save campaign init:', err.message));
     }
 
-    // Start processing after SSE client has time to connect (500ms grace period)
+    // Start after the client has a moment to connect
     setTimeout(() => this.processJob(jobId), 500);
-
     return job;
   }
 
   /**
-   * Main Queue Processing Loop
+   * Main queue loop. Guarded by `isLoopRunning` so pause→resume can never start a
+   * second loop that would send duplicate emails.
    */
   async processJob(jobId) {
     const job = this.jobs.get(jobId);
-    if (!job) return;
+    if (!job || job.isLoopRunning) return;
+    if (job.status === 'stopped' || job.status === 'completed') return;
 
+    job.isLoopRunning = true;
     job.status = 'running';
-    this.emitEvent(jobId, 'status', { status: job.status, message: 'Campaign started' });
-    console.log(`[QueueService] Job ${jobId} started. Total recipients: ${job.recipients.length}`);
+    this.emitEvent(jobId, 'status', { status: 'running', message: 'Campaign started' });
+    this.persist(jobId, { $set: { status: 'running' } });
 
     try {
+      // Download attachments ONCE for the whole campaign
+      if (job.preparedAttachments === null) {
+        try {
+          job.preparedAttachments = await prepareAttachments(job.attachments);
+        } catch (attErr) {
+          job.error = attErr.message;
+          job.status = 'stopped';
+          console.error('[QueueService] Attachment error, campaign stopped:', attErr.message);
+          return;
+        }
+      }
+
       while (job.currentIndex < job.recipients.length) {
-        if (job.status === 'paused') {
-          this.emitEvent(jobId, 'status', { status: 'paused', message: 'Campaign paused' });
-          break; // use break so finally still runs
-        }
-        if (job.status === 'stopped') {
-          this.emitEvent(jobId, 'status', { status: 'stopped', message: 'Campaign stopped by user' });
-          break; // use break so finally still runs
-        }
+        if (job.status !== 'running') break; // paused or stopped
 
         const recipient = job.recipients[job.currentIndex];
-        console.log(`[QueueService] Processing recipient ${job.currentIndex + 1}/${job.total}: ${recipient.email}`);
-        const personalizedSubject = this.replacePlaceholders(job.subjectTemplate, recipient);
-        const personalizedBody = this.replacePlaceholders(job.bodyTemplate, recipient);
-
         const logEntry = {
           index: job.currentIndex + 1,
           email: recipient.email,
@@ -128,98 +161,54 @@ class CampaignQueueService extends EventEmitter {
           error: null
         };
 
-        // Check real-time quota limit
         try {
-          const usage = await getDailyUsage(job.senderEmail, job.profileId);
-          console.log(`[QueueService] Quota check: sent=${usage.sent}, limit=${usage.limit}, remaining=${usage.remaining}, isPro=${usage.isPro}`);
-          if (usage.remaining <= 0 || (!usage.isPro && usage.sent >= usage.limit)) {
-            logEntry.status = 'failed';
-            const isProPlan = usage.plan === 'starter_2_99' || usage.plan === 'starter_1_99' || usage.plan === 'pro';
-            logEntry.error = isProPlan 
-              ? `Pro 2,000 emails quota ended (${usage.sent || 2000}/2,000 used). Please upgrade to renew your 2,000 emails package!`
-              : `Free Trial limit reached (${usage.sent}/${usage.limit} emails used). Please upgrade to Starter Pro ($2.99) for 2,000 emails!`;
-            job.failed++;
-            job.logs.push(logEntry);
+          const personalizedSubject = this.replacePlaceholders(job.subjectTemplate, recipient);
+          const personalizedBody = this.replacePlaceholders(job.bodyTemplate, recipient, true);
 
-            this.emitEvent(jobId, 'email_failed', {
-              jobId,
-              sent: job.sent,
-              failed: job.failed,
-              total: job.total,
-              current: job.currentIndex + 1,
-              log: logEntry,
-              upgradeRequired: true
-            });
-
-            job.currentIndex++;
-            continue;
-          }
-        } catch (uErr) {
-          console.warn('[QueueService] Usage check warning:', uErr.message);
-        }
-
-        try {
-          console.log(`[QueueService] Sending email to: ${recipient.email}`);
           await sendGmailMessage({
             fromEmail: job.senderEmail,
             toEmail: recipient.email,
             subject: personalizedSubject,
             htmlBody: personalizedBody,
-            textBody: personalizedBody.replace(/<[^>]*>?/gm, ''),
-            attachments: job.attachments,
+            textBody: personalizedBody
+              .replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n\n').replace(/<[^>]*>?/gm, '')
+              .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
+              .trim(),
+            attachments: job.preparedAttachments,
             profileId: job.profileId
           });
 
           job.sent++;
           logEntry.status = 'success';
-          job.logs.push(logEntry);
-          console.log(`[QueueService] ✓ Sent to ${recipient.email}. Total sent: ${job.sent}`);
-
-          // Increment daily sent quota
-          incrementDailySent(job.senderEmail, job.profileId).catch(e => console.warn('[QueueService] incrementDailySent warn:', e.message));
-
-          // Persist progress to MongoDB immediately (survives server restarts)
-          if (getIsConnected()) {
-            Campaign.updateOne({ jobId }, { $set: { sentCount: job.sent, failedCount: job.failed, status: 'running' }, $push: { logs: logEntry } })
-              .catch(e => console.warn('[QueueService] DB progress update warn:', e.message));
-          }
-
-          this.emitEvent(jobId, 'email_sent', {
-            jobId,
-            sent: job.sent,
-            failed: job.failed,
-            total: job.total,
-            current: job.currentIndex + 1,
-            log: logEntry
-          });
+          incrementSentCount(job.senderEmail, job.profileId)
+            .catch(e => console.warn('[QueueService] incrementSentCount warn:', e.message));
         } catch (err) {
-          console.error(`[QueueService] ✗ Failed to send to ${recipient.email}:`, err.message);
           job.failed++;
           logEntry.status = 'failed';
-          logEntry.error = err.message || 'Failed to send';
-          job.logs.push(logEntry);
-
-          // Persist failure to MongoDB immediately
-          if (getIsConnected()) {
-            Campaign.updateOne({ jobId }, { $set: { sentCount: job.sent, failedCount: job.failed, status: 'running' }, $push: { logs: logEntry } })
-              .catch(e => console.warn('[QueueService] DB failure update warn:', e.message));
-          }
-
-          this.emitEvent(jobId, 'email_failed', {
-            jobId,
-            sent: job.sent,
-            failed: job.failed,
-            total: job.total,
-            current: job.currentIndex + 1,
-            log: logEntry
-          });
+          const apiMsg = err.response && err.response.data && err.response.data.error;
+          logEntry.error = (apiMsg && (apiMsg.message || apiMsg)) || err.message || 'Failed to send';
+          if (typeof logEntry.error !== 'string') logEntry.error = JSON.stringify(logEntry.error);
+          console.error(`[QueueService] ✗ Failed to send to ${recipient.email}:`, logEntry.error);
         }
 
+        job.logs.push(logEntry);
         job.currentIndex++;
 
-        // Fixed 3s delay between emails
+        this.persist(jobId, {
+          $set: { sentCount: job.sent, failedCount: job.failed },
+          $push: { logs: logEntry }
+        });
+
+        this.emitEvent(jobId, logEntry.status === 'success' ? 'email_sent' : 'email_failed', {
+          jobId,
+          sent: job.sent,
+          failed: job.failed,
+          total: job.total,
+          current: job.currentIndex,
+          log: logEntry
+        });
+
         if (job.currentIndex < job.recipients.length && job.status === 'running') {
-          console.log(`[QueueService] Waiting 3s before next email...`);
           this.emitEvent(jobId, 'delay', {
             delayMs: job.delayMs,
             nextIndex: job.currentIndex + 1,
@@ -227,48 +216,73 @@ class CampaignQueueService extends EventEmitter {
             sent: job.sent,
             failed: job.failed
           });
-          await new Promise(res => setTimeout(res, job.delayMs));
+          await sleep(job.delayMs);
         }
+      }
+
+      if (job.status === 'running' && job.currentIndex >= job.recipients.length) {
+        job.status = 'completed';
       }
     } catch (globalErr) {
       console.error('[QueueService] Critical process error:', globalErr);
+      job.error = globalErr.message;
+      job.status = 'stopped';
     } finally {
-      job.status = 'completed';
-      this.emitEvent(jobId, 'completed', {
-        jobId,
-        total: job.total,
-        sent: job.sent,
-        failed: job.failed,
-        logs: job.logs
-      });
-
-      // Update MongoDB Campaign
-      if (getIsConnected()) {
-        Campaign.updateOne(
-          { jobId },
-          {
-            $set: {
-              status: 'completed',
-              sentCount: job.sent,
-              failedCount: job.failed,
-              logs: job.logs,
-              completedAt: new Date()
-            }
-          }
-        ).catch(err => console.warn('[QueueService] DB update campaign complete:', err.message));
-      }
+      job.isLoopRunning = false;
+      this.finalize(jobId);
     }
+  }
+
+  /** Emits the right terminal/paused event and persists the final state */
+  finalize(jobId) {
+    const job = this.jobs.get(jobId);
+    if (!job) return;
+
+    if (job.status === 'paused') {
+      this.emitEvent(jobId, 'status', { status: 'paused', message: 'Campaign paused' });
+      this.persist(jobId, { $set: { status: 'paused', sentCount: job.sent, failedCount: job.failed } });
+      return;
+    }
+
+    // A loop that ended because the campaign was resumed while it was finishing a sleep
+    // is handled by resumeCampaign — only finalize genuinely finished jobs.
+    if (job.status !== 'completed' && job.status !== 'stopped') return;
+
+    this.emitEvent(jobId, 'completed', {
+      jobId,
+      status: job.status,
+      total: job.total,
+      sent: job.sent,
+      failed: job.failed,
+      error: job.error,
+      logs: job.logs
+    });
+
+    this.persist(jobId, {
+      $set: {
+        status: job.status,
+        sentCount: job.sent,
+        failedCount: job.failed,
+        logs: job.logs,
+        error: job.error,
+        completedAt: new Date()
+      }
+    });
+
+    // Free memory later — the record stays in MongoDB
+    setTimeout(() => {
+      this.jobs.delete(jobId);
+      this.sseClients.delete(jobId);
+    }, JOB_RETENTION_MS).unref();
   }
 
   pauseCampaign(jobId) {
     const job = this.jobs.get(jobId);
     if (!job) throw new Error('Campaign job not found');
-    if (job.status === 'running') {
+    if (job.status === 'running' || job.status === 'pending') {
       job.status = 'paused';
       this.emitEvent(jobId, 'status', { status: 'paused', message: 'Campaign paused' });
-      if (getIsConnected()) {
-        Campaign.updateOne({ jobId }, { $set: { status: 'paused' } }).catch(() => {});
-      }
+      this.persist(jobId, { $set: { status: 'paused' } });
     }
     return job;
   }
@@ -279,10 +293,9 @@ class CampaignQueueService extends EventEmitter {
     if (job.status === 'paused') {
       job.status = 'running';
       this.emitEvent(jobId, 'status', { status: 'running', message: 'Campaign resumed' });
-      if (getIsConnected()) {
-        Campaign.updateOne({ jobId }, { $set: { status: 'running' } }).catch(() => {});
-      }
-      this.processJob(jobId);
+      this.persist(jobId, { $set: { status: 'running' } });
+      // If the old loop is still alive (sleeping), it simply continues; otherwise start a new one
+      if (!job.isLoopRunning) this.processJob(jobId);
     }
     return job;
   }
@@ -290,11 +303,11 @@ class CampaignQueueService extends EventEmitter {
   stopCampaign(jobId) {
     const job = this.jobs.get(jobId);
     if (!job) throw new Error('Campaign job not found');
+    if (job.status === 'completed' || job.status === 'stopped') return job;
     job.status = 'stopped';
     this.emitEvent(jobId, 'status', { status: 'stopped', message: 'Campaign stopped' });
-    if (getIsConnected()) {
-      Campaign.updateOne({ jobId }, { $set: { status: 'stopped' } }).catch(() => {});
-    }
+    // If no loop is running (e.g. paused), finalize right away; otherwise the loop finalizes
+    if (!job.isLoopRunning) this.finalize(jobId);
     return job;
   }
 
@@ -310,9 +323,7 @@ class CampaignQueueService extends EventEmitter {
 
     res.on('close', () => {
       const clients = this.sseClients.get(jobId);
-      if (clients) {
-        clients.delete(res);
-      }
+      if (clients) clients.delete(res);
     });
   }
 
@@ -324,9 +335,7 @@ class CampaignQueueService extends EventEmitter {
     for (const client of clients) {
       try {
         client.write(payload);
-        if (typeof client.flush === 'function') {
-          client.flush();
-        }
+        if (typeof client.flush === 'function') client.flush();
       } catch (err) {
         console.error('[QueueService] Error writing SSE event:', err);
       }

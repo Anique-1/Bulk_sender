@@ -9,6 +9,7 @@ const AttachmentSchema = new mongoose.Schema({
   resourceType: { type: String, default: 'image' }, // 'image' | 'raw'
   bytes: { type: Number },
   uploaderEmail: { type: String, default: 'anonymous' },
+  profileId: { type: String, default: null, index: true },
   createdAt: { type: Date, default: Date.now }
 }, {
   timestamps: true

@@ -1,8 +1,12 @@
 const express = require('express');
 const router = express.Router();
 const { getOAuth2Client, SCOPES } = require('../config/googleAuth');
-const { saveAccount, saveManualAccount, listAccounts, deleteAccount } = require('../services/tokenService');
+const { saveAccount, saveManualAccount, listAccountsAsync, deleteAccount } = require('../services/tokenService');
 const { verifySmtpCredentials } = require('../services/mailerService');
+
+const escapeHtml = (v) => String(v == null ? '' : v)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
 /**
  * POST /api/auth/manual
@@ -128,10 +132,10 @@ router.get('/google/callback', async (req, res) => {
       <head>
         <title>Authentication Failed</title>
         <style>
-          body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #fff; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
-          .card { background: #1e293b; padding: 2.5rem; border-radius: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); text-align: center; max-width: 400px; }
-          h2 { color: #f87171; margin-bottom: 0.5rem; }
-          p { color: #94a3b8; font-size: 0.95rem; }
+          body { font-family: 'DM Sans', -apple-system, 'Segoe UI', sans-serif; background: #FFF8EF; color: #26213F; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
+          .card { background: #fff; padding: 2.5rem; border-radius: 18px; border: 2px solid #26213F; box-shadow: 5px 5px 0 #26213F; text-align: center; max-width: 400px; }
+          h2 { color: #E5484D; margin-bottom: 0.5rem; }
+          p { color: #5E5A78; font-size: 0.95rem; }
         </style>
       </head>
       <body>
@@ -142,6 +146,10 @@ router.get('/google/callback', async (req, res) => {
       </body>
       </html>
     `);
+  }
+
+  if (!code) {
+    return res.status(400).send('<h3>Missing authorization code</h3><p>Please start the connection again from the extension.</p>');
   }
 
   try {
@@ -165,72 +173,20 @@ router.get('/google/callback', async (req, res) => {
       <head>
         <title>Gmail Connected Successfully</title>
         <style>
-          body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: #090d16;
-            color: #f8fafc;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            height: 100vh;
-            margin: 0;
-          }
-          .card {
-            background: rgba(30, 41, 59, 0.7);
-            backdrop-filter: blur(12px);
-            border: 1px solid rgba(255, 255, 255, 0.1);
-            padding: 3rem 2.5rem;
-            border-radius: 20px;
-            box-shadow: 0 20px 40px rgba(0, 0, 0, 0.6);
-            text-align: center;
-            max-width: 420px;
-          }
-          .avatar {
-            width: 72px;
-            height: 72px;
-            border-radius: 50%;
-            border: 3px solid #38bdf8;
-            margin-bottom: 1.25rem;
-            object-fit: cover;
-          }
-          h2 {
-            margin: 0 0 0.5rem 0;
-            font-size: 1.5rem;
-            background: linear-gradient(135deg, #38bdf8, #818cf8);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-          }
-          .email {
-            font-size: 1.05rem;
-            font-weight: 600;
-            color: #e2e8f0;
-            margin-bottom: 1.5rem;
-          }
-          .badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            background: rgba(34, 197, 94, 0.15);
-            color: #4ade80;
-            padding: 6px 14px;
-            border-radius: 9999px;
-            font-size: 0.85rem;
-            font-weight: 500;
-            margin-bottom: 1.5rem;
-          }
-          p {
-            color: #94a3b8;
-            font-size: 0.9rem;
-            line-height: 1.5;
-            margin: 0;
-          }
+          body { font-family: 'DM Sans', -apple-system, 'Segoe UI', sans-serif; background: #FFF8EF; color: #26213F; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
+          .card { background: #fff; border: 2px solid #26213F; box-shadow: 6px 6px 0 #26213F; padding: 2.75rem 2.5rem; border-radius: 20px; text-align: center; max-width: 420px; }
+          .avatar { width: 72px; height: 72px; border-radius: 18px; border: 2px solid #26213F; box-shadow: 3px 3px 0 #26213F; margin-bottom: 1.25rem; object-fit: cover; }
+          h2 { margin: 0 0 0.4rem 0; font-size: 1.6rem; color: #26213F; }
+          .email { font-size: 1.05rem; font-weight: 600; color: #5E5A78; margin-bottom: 1.25rem; }
+          .badge { display: inline-flex; align-items: center; gap: 6px; background: #D6F5E5; color: #1E9E63; padding: 6px 14px; border-radius: 9999px; font-size: 0.85rem; font-weight: 700; margin-bottom: 1.25rem; }
+          p { color: #5E5A78; font-size: 0.92rem; line-height: 1.5; margin: 0; }
         </style>
       </head>
       <body>
         <div class="card">
-          ${profile.picture ? `<img src="${profile.picture}" class="avatar" alt="Avatar" />` : ''}
+          ${profile.picture ? `<img src="${escapeHtml(profile.picture)}" class="avatar" alt="Avatar" />` : ''}
           <h2>Account Connected!</h2>
-          <div class="email">${profile.email}</div>
+          <div class="email">${escapeHtml(profile.email)}</div>
           <div class="badge">✓ Ready for Bulk Sending</div>
           <p>Your Gmail account is now securely linked. You can close this tab and return to the Chrome Extension.</p>
         </div>
@@ -246,7 +202,7 @@ router.get('/google/callback', async (req, res) => {
     `);
   } catch (err) {
     console.error('Error exchanging OAuth token:', err);
-    res.status(500).send(`<h3>Authentication Error</h3><p>${err.message}</p>`);
+    res.status(500).send(`<h3>Authentication Error</h3><p>${escapeHtml(err.message)}</p>`);
   }
 });
 
@@ -254,10 +210,10 @@ router.get('/google/callback', async (req, res) => {
  * GET /api/auth/accounts
  * Returns ONLY the accounts belonging to this Chrome profile (x-profile-id header)
  */
-router.get('/accounts', (req, res) => {
+router.get('/accounts', async (req, res) => {
   const profileId = req.headers['x-profile-id'] || null;
   try {
-    const accounts = listAccounts(profileId);
+    const accounts = await listAccountsAsync(profileId);
     res.json({ success: true, accounts });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

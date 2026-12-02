@@ -5,7 +5,7 @@ const { getIsConnected } = require('../config/db');
 /**
  * Upload a file buffer (PDF, image, document) to Cloudinary
  */
-async function uploadToCloudinary({ buffer, originalname, mimetype, uploaderEmail = '' }) {
+async function uploadToCloudinary({ buffer, originalname, mimetype, uploaderEmail = '', profileId = null }) {
   if (!isCloudinaryConfigured()) {
     throw new Error('Cloudinary is not configured. Please add CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in backend/.env');
   }
@@ -43,7 +43,8 @@ async function uploadToCloudinary({ buffer, originalname, mimetype, uploaderEmai
           format: result.format || (isPdf ? 'pdf' : 'unknown'),
           resourceType: result.resource_type || resourceType,
           bytes: result.bytes,
-          uploaderEmail: uploaderEmail || 'anonymous'
+          uploaderEmail: uploaderEmail || 'anonymous',
+          profileId
         };
 
         // Save to MongoDB if connected
@@ -56,6 +57,7 @@ async function uploadToCloudinary({ buffer, originalname, mimetype, uploaderEmai
           }
         }
 
+        delete fileData.profileId;
         resolve(fileData);
       }
     );
@@ -85,11 +87,10 @@ async function deleteFromCloudinary(publicId, resourceType = 'image') {
 /**
  * List recent uploaded files
  */
-async function listRecentFiles(uploaderEmail) {
-  if (getIsConnected()) {
+async function listRecentFiles(profileId) {
+  if (getIsConnected() && profileId) {
     try {
-      const query = uploaderEmail ? { uploaderEmail } : {};
-      return await Attachment.find(query).sort({ createdAt: -1 }).limit(20).lean();
+      return await Attachment.find({ profileId }).sort({ createdAt: -1 }).limit(20).lean();
     } catch (err) {
       console.warn('[Cloudinary] DB list failed:', err.message);
     }
