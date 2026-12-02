@@ -13,10 +13,12 @@ function getOAuth2Client() {
   return new OAuth2Client(clientId, clientSecret, redirectUri);
 }
 
-// Scopes required for bulk sending and identifying sender account
+// Scopes required for bulk sending and identifying sender account.
+// Only gmail.send (a "sensitive" scope) is needed — SendEO never reads or drafts mail.
+// gmail.compose was removed: it is a "restricted" scope that would require a paid
+// CASA security assessment before Google will verify the app.
 const SCOPES = [
   'https://www.googleapis.com/auth/gmail.send',
-  'https://www.googleapis.com/auth/gmail.compose',
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile',
   'openid'
