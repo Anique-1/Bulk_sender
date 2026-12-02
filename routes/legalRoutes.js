@@ -273,7 +273,7 @@ const TERMS_HTML = `<!DOCTYPE html>
     <h2>5. Contact Information</h2>
     <p>For support or questions regarding these terms, please contact:<br>
     Email: <a href="mailto:muhammadanique81@gmail.com">muhammadanique81@gmail.com</a><br>
-    Website: <a href="https://app.replyeo.com" target="_blank" rel="noopener noreferrer">https://app.replyeo.com</a></p>
+    Website: <a href="https://replyeo.com" target="_blank" rel="noopener noreferrer">https://replyeo.com</a></p>
 
     <div class="footer">
       &copy; 2026 SendEO. All rights reserved. Powered by ReplyEO.
