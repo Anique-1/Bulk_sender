@@ -96,13 +96,19 @@ apiRouter.post('/threads', async (req, res) => {
   }
 });
 
-/** POST /api/tracking/self { trackIds: [...] } — the sender is viewing their own sent email */
+/**
+ * POST /api/tracking/self { trackIds: [...], viewerEmail }
+ * Gmail is showing these tracked emails. Only when the Gmail account viewing them IS the sender
+ * do we ignore the open — a recipient reading the email in the same browser is a real open.
+ */
 apiRouter.post('/self', async (req, res) => {
   try {
     const trackIds = (Array.isArray(req.body.trackIds) ? req.body.trackIds : [])
       .map(String).filter(id => TRACK_ID_RE.test(id)).slice(0, 50);
+    const viewerEmail = String(req.body.viewerEmail || '').toLowerCase().trim();
+    if (!viewerEmail) return res.json({ success: true, updated: 0 });
     const isOwner = await ownershipChecker(req.profileId);
-    const updated = await markSelfView(trackIds, async (doc) => isOwner(doc));
+    const updated = await markSelfView(trackIds, async (doc) => isOwner(doc) && doc.senderEmail === viewerEmail);
     res.json({ success: true, updated });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -174,15 +180,21 @@ apiRouter.post('/compose/sent', async (req, res) => {
   }
 });
 
-/** POST /api/tracking/link { trackId, threadId } — attach a Gmail conversation id to an email sent from Gmail */
+/**
+ * POST /api/tracking/link { trackId, threadId, viewerEmail }
+ * Attach the SENDER's Gmail conversation id to an email. Conversation ids differ per mailbox,
+ * so a recipient's view must never overwrite it.
+ */
 apiRouter.post('/link', async (req, res) => {
   try {
     const trackId = String(req.body.trackId || '');
     const threadId = String(req.body.threadId || '').toLowerCase();
+    const viewerEmail = String(req.body.viewerEmail || '').toLowerCase().trim();
     if (!/^[0-9a-f]{8,24}$/.test(threadId)) return res.status(400).json({ success: false, error: 'Bad thread id.' });
     const isOwner = await ownershipChecker(req.profileId);
     const doc = await Tracking.findOne({ trackId, status: 'sent' });
     if (!doc || !isOwner(doc)) return res.status(404).json({ success: false, error: 'Unknown tracking id.' });
+    if (viewerEmail !== doc.senderEmail) return res.json({ success: true, linked: false }); // recipient's mailbox
     if (doc.gmailThreadId !== threadId) {
       doc.gmailThreadId = threadId;
       await doc.save();

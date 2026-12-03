@@ -145,6 +145,7 @@ function toSummary(doc) {
   return {
     trackId: doc.trackId,
     jobId: doc.jobId,
+    senderEmail: doc.senderEmail,
     source: doc.source || 'campaign',
     recipients: doc.recipients || [],
     threadId: doc.gmailThreadId,
