@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const queueService = require('../services/queueService');
 const Campaign = require('../models/Campaign');
+const Tracking = require('../models/Tracking');
 const { getIsConnected } = require('../config/db');
 const { getAccountAsync, listAccountsAsync } = require('../services/tokenService');
 
@@ -20,7 +21,7 @@ function ownsJob(job, profileId) {
  * Starts a new bulk email campaign — free & unlimited for everyone.
  */
 router.post('/start', async (req, res) => {
-  const { senderEmail, recipients, subjectTemplate, bodyTemplate, attachments } = req.body;
+  const { senderEmail, recipients, subjectTemplate, bodyTemplate, attachments, trackOpens, trackClicks } = req.body;
   const profileId = getProfileId(req);
 
   if (!senderEmail) {
@@ -54,7 +55,9 @@ router.post('/start', async (req, res) => {
       subjectTemplate,
       bodyTemplate,
       attachments: Array.isArray(attachments) ? attachments : [],
-      profileId
+      profileId,
+      trackOpens: trackOpens !== false,
+      trackClicks: trackClicks !== false
     });
 
     if (job.total === 0) {
@@ -100,6 +103,26 @@ router.get('/history', async (req, res) => {
       .limit(50)
       .select('-logs -bodyTemplate')
       .lean();
+
+    // Opens & clicks per campaign (unique recipients who opened / clicked)
+    const stats = await Tracking.aggregate([
+      { $match: { jobId: { $in: campaigns.map(c => c.jobId) }, status: 'sent' } },
+      { $group: {
+        _id: '$jobId',
+        tracked: { $sum: 1 },
+        opened: { $sum: { $cond: [{ $gt: ['$openCount', 0] }, 1, 0] } },
+        clicked: { $sum: { $cond: [{ $gt: ['$clickCount', 0] }, 1, 0] } },
+        totalOpens: { $sum: '$openCount' },
+        totalClicks: { $sum: '$clickCount' }
+      } }
+    ]);
+    const byJob = Object.fromEntries(stats.map(s => [s._id, s]));
+    for (const c of campaigns) {
+      const s = byJob[c.jobId];
+      c.tracking = s
+        ? { tracked: s.tracked, opened: s.opened, clicked: s.clicked, totalOpens: s.totalOpens, totalClicks: s.totalClicks }
+        : null;
+    }
     return res.json({ success: true, campaigns });
   } catch (err) {
     console.warn('[CampaignRoutes] History fetch error:', err.message);

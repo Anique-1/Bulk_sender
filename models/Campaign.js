@@ -6,7 +6,8 @@ const CampaignLogSchema = new mongoose.Schema({
   name: { type: String, default: '' },
   timestamp: { type: Date, default: Date.now },
   status: { type: String, enum: ['success', 'failed', 'pending'], default: 'pending' },
-  error: { type: String, default: null }
+  error: { type: String, default: null },
+  trackId: { type: String, default: null }
 }, { _id: false });
 
 const CampaignSchema = new mongoose.Schema({
@@ -30,6 +31,8 @@ const CampaignSchema = new mongoose.Schema({
     default: 'pending'
   },
   error: { type: String, default: null },
+  trackOpens: { type: Boolean, default: true },
+  trackClicks: { type: Boolean, default: true },
   logs: [CampaignLogSchema],
   startedAt: { type: Date, default: Date.now },
   completedAt: { type: Date }

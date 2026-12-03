@@ -4,6 +4,8 @@ const { sendGmailMessage, prepareAttachments } = require('./gmailService');
 const { incrementSentCount } = require('./tokenService');
 const { getIsConnected } = require('../config/db');
 const Campaign = require('../models/Campaign');
+const Tracking = require('../models/Tracking');
+const { newTrackId, injectTracking } = require('./trackingService');
 
 const DELAY_MS = 3000;                 // Safe 3s interval between emails
 const JOB_RETENTION_MS = 6 * 60 * 60 * 1000; // Finished jobs stay in memory for 6h
@@ -46,7 +48,7 @@ class CampaignQueueService extends EventEmitter {
   /**
    * Create and start a new bulk sending campaign
    */
-  createCampaign({ senderEmail, recipients, subjectTemplate, bodyTemplate, attachments = [], profileId }) {
+  createCampaign({ senderEmail, recipients, subjectTemplate, bodyTemplate, attachments = [], profileId, trackOpens = true, trackClicks = true }) {
     const jobId = uuidv4();
 
     const seen = new Set();
@@ -89,6 +91,8 @@ class CampaignQueueService extends EventEmitter {
       attachments: Array.isArray(attachments) ? attachments : [],
       preparedAttachments: null,
       profileId: profileId || null,
+      trackOpens: trackOpens !== false,
+      trackClicks: trackClicks !== false,
       delayMs: DELAY_MS,
       currentIndex: 0,
       logs: [],
@@ -112,6 +116,8 @@ class CampaignQueueService extends EventEmitter {
           size: a.bytes
         })),
         totalRecipients: job.total,
+        trackOpens: job.trackOpens,
+        trackClicks: job.trackClicks,
         status: 'pending'
       }).catch(err => console.warn('[QueueService] DB save campaign init:', err.message));
     }
@@ -161,15 +167,40 @@ class CampaignQueueService extends EventEmitter {
           error: null
         };
 
+        let trackId = null;
         try {
           const personalizedSubject = this.replacePlaceholders(job.subjectTemplate, recipient);
           const personalizedBody = this.replacePlaceholders(job.bodyTemplate, recipient, true);
 
-          await sendGmailMessage({
+          // Open / click tracking: invisible pixel + tracked links (needs MongoDB)
+          let htmlBody = personalizedBody;
+          if ((job.trackOpens || job.trackClicks) && getIsConnected()) {
+            try {
+              trackId = newTrackId();
+              await Tracking.create({
+                trackId,
+                jobId,
+                profileId: job.profileId,
+                senderEmail: job.senderEmail,
+                recipient: recipient.email,
+                recipientName: recipient.name || '',
+                subject: personalizedSubject,
+                status: 'sending'
+              });
+              htmlBody = injectTracking(personalizedBody, trackId, { opens: job.trackOpens, clicks: job.trackClicks });
+              logEntry.trackId = trackId;
+            } catch (trackErr) {
+              console.warn('[QueueService] Tracking disabled for this email:', trackErr.message);
+              trackId = null;
+              htmlBody = personalizedBody;
+            }
+          }
+
+          const result = await sendGmailMessage({
             fromEmail: job.senderEmail,
             toEmail: recipient.email,
             subject: personalizedSubject,
-            htmlBody: personalizedBody,
+            htmlBody,
             textBody: personalizedBody
               .replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n\n').replace(/<[^>]*>?/gm, '')
               .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
@@ -177,6 +208,18 @@ class CampaignQueueService extends EventEmitter {
             attachments: job.preparedAttachments,
             profileId: job.profileId
           });
+
+          if (trackId) {
+            Tracking.updateOne({ trackId }, {
+              $set: {
+                status: 'sent',
+                sentAt: new Date(),
+                gmailMessageId: (result && result.id) || null,
+                gmailThreadId: (result && result.threadId) || null,
+                smtpMessageId: (result && result.messageId) || null
+              }
+            }).catch(e => console.warn('[QueueService] tracking update warn:', e.message));
+          }
 
           job.sent++;
           logEntry.status = 'success';
@@ -189,6 +232,7 @@ class CampaignQueueService extends EventEmitter {
           logEntry.error = (apiMsg && (apiMsg.message || apiMsg)) || err.message || 'Failed to send';
           if (typeof logEntry.error !== 'string') logEntry.error = JSON.stringify(logEntry.error);
           console.error(`[QueueService] ✗ Failed to send to ${recipient.email}:`, logEntry.error);
+          if (trackId) Tracking.deleteOne({ trackId }).catch(() => {});
         }
 
         job.logs.push(logEntry);

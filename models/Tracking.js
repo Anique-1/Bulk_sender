@@ -1,0 +1,43 @@
+const mongoose = require('mongoose');
+
+/**
+ * One document per tracked email (one recipient of one campaign).
+ * Opens are recorded via an invisible 1x1 image, clicks via redirect links.
+ */
+const EventSchema = new mongoose.Schema({
+  at: { type: Date, default: Date.now },
+  via: { type: String, default: 'other' }, // 'gmail' | 'apple' | 'outlook' | 'other'
+  url: { type: String }                    // clicks only
+}, { _id: false });
+
+const TrackingSchema = new mongoose.Schema({
+  trackId: { type: String, required: true, unique: true },
+  jobId: { type: String, index: true },
+  profileId: { type: String, index: true },
+  senderEmail: { type: String, lowercase: true, index: true },
+  recipient: { type: String, lowercase: true },
+  recipientName: { type: String, default: '' },
+  subject: { type: String, default: '' },
+
+  // Gmail ids (OAuth senders) — gmailThreadId matches Gmail web's data-legacy-thread-id
+  gmailMessageId: { type: String, default: null },
+  gmailThreadId: { type: String, default: null, index: true },
+  smtpMessageId: { type: String, default: null },
+
+  status: { type: String, enum: ['sending', 'sent'], default: 'sending' },
+  sentAt: { type: Date, default: Date.now },
+
+  openCount: { type: Number, default: 0 },
+  firstOpenAt: { type: Date, default: null },
+  lastOpenAt: { type: Date, default: null },
+  opens: { type: [EventSchema], default: [] },     // last 50
+
+  clickCount: { type: Number, default: 0 },
+  lastClickAt: { type: Date, default: null },
+  clicks: { type: [EventSchema], default: [] },    // last 50
+
+  // While the sender views their own sent email in Gmail, opens are ignored
+  selfUntil: { type: Date, default: null }
+}, { timestamps: true });
+
+module.exports = mongoose.models.Tracking || mongoose.model('Tracking', TrackingSchema);

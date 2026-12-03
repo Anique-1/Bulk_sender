@@ -9,6 +9,7 @@ const campaignRoutes = require('./routes/campaignRoutes');
 const uploadRoutes = require('./routes/uploadRoutes');
 const subscriptionRoutes = require('./routes/subscriptionRoutes');
 const legalRoutes = require('./routes/legalRoutes');
+const trackingRoutes = require('./routes/trackingRoutes');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -57,6 +58,9 @@ app.use(express.json({
 }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
+// Open-pixel & click-redirect endpoints (registered before the logger: they are hit a lot)
+app.use('/', trackingRoutes.publicRouter);
+
 // Request logger
 app.use((req, res, next) => {
   console.log(`[${new Date().toLocaleTimeString()}] ${req.method} ${req.url}`);
@@ -72,6 +76,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/campaign', campaignRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/subscription', subscriptionRoutes);
+app.use('/api/tracking', trackingRoutes.apiRouter);
 
 // Health check endpoint
 app.get('/', (req, res) => {

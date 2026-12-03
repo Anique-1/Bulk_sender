@@ -121,6 +121,8 @@ const PRIVACY_HTML = `<!DOCTYPE html>
       <li><strong>Google Account Information:</strong> Your authorized email address, display name, and OAuth 2.0 access/refresh tokens obtained when you connect your Google account.</li>
       <li><strong>Email Content & Templates:</strong> Email subject lines, recipient lists (CSV uploads or manual input), message bodies, and attachments that you draft to send.</li>
       <li><strong>Usage Statistics:</strong> A simple count of emails sent per connected account, shown to you for your own reference.</li>
+      <li><strong>Email Open &amp; Link-Click Tracking:</strong> When the sender turns on tracking (on by default, can be switched off for each campaign), SendEO adds a tiny invisible image to each email and routes its links through our server. This tells the sender when an email was opened and which links were clicked. We record only the time and the type of email app (for example Gmail). We do not store IP addresses or locations.</li>
+      <li><strong>Read Receipts in Gmail:</strong> The SendEO Chrome extension shows read receipts (✓ / ✓✓) next to emails in Gmail. To do this it reads only the conversation IDs visible in your Gmail list and detects SendEO's own tracking image in emails you sent. It does not read, store or upload the content of your emails.</li>
     </ul>
 
     <h2>2. How We Use Your Information</h2>
