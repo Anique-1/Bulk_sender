@@ -5,7 +5,8 @@ const AccountSchema = new mongoose.Schema({
   email: { type: String, required: true, unique: true, lowercase: true, trim: true },
   name: { type: String, default: '' },
   picture: { type: String, default: '' },
-  profileId: { type: String, default: null, index: true },
+  profileId: { type: String, default: null, index: true },      // browser profile that connected it last
+  profileIds: { type: [String], default: [], index: true },     // every browser profile it is connected in (web app + extension)
   isConnected: { type: Boolean, default: true },
   type: { type: String, enum: ['oauth', 'smtp'], default: 'oauth' },
 

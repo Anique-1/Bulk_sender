@@ -20,6 +20,11 @@ try {
 
 const cleanEmailOf = (email) => (email || '').toLowerCase().trim();
 
+/** MongoDB filter: accounts connected in this browser profile (one Gmail can be connected in several) */
+const profileFilter = (profileId) => (profileId
+  ? { $or: [{ profileId }, { profileIds: profileId }] }
+  : { profileId: null });
+
 /**
  * Returns the path to the accounts file for the given profileId.
  * Each Chrome profile gets its own isolated file: accounts_<profileId>.json
@@ -85,6 +90,12 @@ function fromDbDoc(doc) {
 async function syncAccountToDb(accountData, extraSet = {}) {
   if (!getIsConnected()) return;
   try {
+    // Keep every browser profile this account is already connected in (older records only had profileId)
+    const prev = await Account.findOne({ email: accountData.email }).select('profileId profileIds isConnected').lean();
+    const profiles = new Set(prev && prev.isConnected ? [...(prev.profileIds || []), prev.profileId].filter(Boolean) : []);
+    if (accountData.profileId) profiles.add(accountData.profileId);
+    extraSet = { ...extraSet, profileIds: [...profiles] };
+
     await Account.findOneAndUpdate(
       { email: accountData.email },
       {
@@ -198,7 +209,7 @@ async function listAccountsAsync(profileId) {
   const local = loadAccounts(profileId);
   if (getIsConnected() && profileId) {
     try {
-      const dbAccounts = await Account.find({ profileId, isConnected: true }).lean();
+      const dbAccounts = await Account.find({ ...profileFilter(profileId), isConnected: true }).lean();
       let changed = false;
       for (const doc of dbAccounts) {
         if (!local.some(a => cleanEmailOf(a.email) === doc.email)) {
@@ -231,7 +242,7 @@ async function getAccountAsync(email, profileId) {
 
   if (getIsConnected()) {
     try {
-      const doc = await Account.findOne({ email: cleanEmailOf(email), profileId: profileId || null, isConnected: true }).lean();
+      const doc = await Account.findOne({ email: cleanEmailOf(email), ...profileFilter(profileId), isConnected: true }).lean();
       if (doc) {
         const account = fromDbDoc(doc);
         upsertLocalAccount(account, profileId);
@@ -257,11 +268,23 @@ async function deleteAccount(email, profileId) {
   let dbRemoved = false;
   if (getIsConnected()) {
     try {
-      const r = await Account.updateOne(
-        { email: cleanEmail, profileId: profileId || null },
-        { $set: { isConnected: false, tokens: {}, smtp: {} } }
-      );
-      dbRemoved = r.modifiedCount > 0;
+      // Remove only THIS browser profile; keep the account connected wherever else it is used
+      const doc = await Account.findOne({ email: cleanEmail, ...profileFilter(profileId) });
+      if (doc) {
+        const remaining = (doc.profileIds || []).filter(p => p !== profileId);
+        if (doc.profileId && doc.profileId !== profileId && !remaining.includes(doc.profileId)) remaining.push(doc.profileId);
+        doc.profileIds = remaining;
+        if (remaining.length === 0) {
+          doc.isConnected = false;
+          doc.profileId = null;
+          doc.tokens = {};
+          doc.smtp = {};
+        } else if (doc.profileId === profileId) {
+          doc.profileId = remaining[0];
+        }
+        await doc.save();
+        dbRemoved = true;
+      }
       console.log(`[MongoDB] 🗑️ Disconnected account in DB: ${cleanEmail} (profile: ${profileId || 'global'})`);
     } catch (e) {
       console.warn('[MongoDB] Delete error:', e.message);
