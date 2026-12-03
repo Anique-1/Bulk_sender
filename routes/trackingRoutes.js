@@ -2,7 +2,10 @@ const express = require('express');
 const Tracking = require('../models/Tracking');
 const { getIsConnected } = require('../config/db');
 const { listAccountsAsync } = require('../services/tokenService');
-const { verifyLink, recordOpen, recordClick, markSelfView, toSummary } = require('../services/trackingService');
+const { verifyLink, recordOpen, recordClick, markSelfView, toSummary, newTrackId, pixelUrl } = require('../services/trackingService');
+
+const DRAFT_TTL_MS = 7 * 24 * 3600 * 1000;
+const EMAIL_RE = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
 
 // 1x1 transparent GIF
 const PIXEL = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
@@ -101,6 +104,90 @@ apiRouter.post('/self', async (req, res) => {
     const isOwner = await ownershipChecker(req.profileId);
     const updated = await markSelfView(trackIds, async (doc) => isOwner(doc));
     res.json({ success: true, updated });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/** GET /api/tracking/status?email= — is this Gmail account connected to SendEO in this browser? */
+apiRouter.get('/status', async (req, res) => {
+  try {
+    const email = String(req.query.email || '').toLowerCase().trim();
+    const accounts = await listAccountsAsync(req.profileId);
+    res.json({
+      success: true,
+      email,
+      connected: Boolean(email) && accounts.some(a => a.email.toLowerCase() === email),
+      accounts: accounts.map(a => a.email)
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * POST /api/tracking/compose/start { senderEmail }
+ * Called when a Gmail compose window opens: returns a tracking id + pixel URL that the
+ * extension inserts into the email when the user clicks Send. Unsent drafts expire after 7 days.
+ */
+apiRouter.post('/compose/start', async (req, res) => {
+  try {
+    const senderEmail = String(req.body.senderEmail || '').toLowerCase().trim();
+    const accounts = await listAccountsAsync(req.profileId);
+    if (!accounts.some(a => a.email.toLowerCase() === senderEmail)) {
+      return res.status(403).json({ success: false, error: 'This Gmail account is not connected to SendEO.' });
+    }
+    const trackId = newTrackId();
+    await Tracking.create({
+      trackId,
+      profileId: req.profileId,
+      senderEmail,
+      source: 'gmail',
+      status: 'draft',
+      expiresAt: new Date(Date.now() + DRAFT_TTL_MS)
+    });
+    res.json({ success: true, trackId, pixelUrl: pixelUrl(trackId) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/** POST /api/tracking/compose/sent { trackId, recipients, subject } — the user clicked Send in Gmail */
+apiRouter.post('/compose/sent', async (req, res) => {
+  try {
+    const trackId = String(req.body.trackId || '');
+    const recipients = (Array.isArray(req.body.recipients) ? req.body.recipients : [])
+      .map(r => String(r).toLowerCase().trim()).filter(r => EMAIL_RE.test(r)).slice(0, 100);
+    const subject = String(req.body.subject || '').slice(0, 500);
+    const doc = await Tracking.findOne({ trackId, profileId: req.profileId, source: 'gmail' });
+    if (!doc) return res.status(404).json({ success: false, error: 'Unknown tracking id.' });
+    doc.status = 'sent';
+    doc.sentAt = new Date();
+    doc.expiresAt = null;
+    doc.recipients = recipients;
+    doc.recipient = recipients[0] || '';
+    doc.subject = subject;
+    await doc.save();
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/** POST /api/tracking/link { trackId, threadId } — attach a Gmail conversation id to an email sent from Gmail */
+apiRouter.post('/link', async (req, res) => {
+  try {
+    const trackId = String(req.body.trackId || '');
+    const threadId = String(req.body.threadId || '').toLowerCase();
+    if (!/^[0-9a-f]{8,24}$/.test(threadId)) return res.status(400).json({ success: false, error: 'Bad thread id.' });
+    const isOwner = await ownershipChecker(req.profileId);
+    const doc = await Tracking.findOne({ trackId, status: 'sent' });
+    if (!doc || !isOwner(doc)) return res.status(404).json({ success: false, error: 'Unknown tracking id.' });
+    if (doc.gmailThreadId !== threadId) {
+      doc.gmailThreadId = threadId;
+      await doc.save();
+    }
+    res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

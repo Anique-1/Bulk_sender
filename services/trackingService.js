@@ -80,7 +80,7 @@ function detectClient(userAgent = '') {
 
 async function recordOpen(trackId, userAgent) {
   const doc = await Tracking.findOne({ trackId }).select('selfUntil lastOpenAt status').lean();
-  if (!doc) return;
+  if (!doc || doc.status === 'draft') return;  // drafts are never opened by recipients
   const now = new Date();
   if (doc.selfUntil && doc.selfUntil > now) return;                                 // sender viewing own email
   if (doc.lastOpenAt && now - new Date(doc.lastOpenAt) < DUPLICATE_WINDOW_MS) return; // duplicate fetch
@@ -145,6 +145,8 @@ function toSummary(doc) {
   return {
     trackId: doc.trackId,
     jobId: doc.jobId,
+    source: doc.source || 'campaign',
+    recipients: doc.recipients || [],
     threadId: doc.gmailThreadId,
     recipient: doc.recipient,
     recipientName: doc.recipientName,

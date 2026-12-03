@@ -24,7 +24,11 @@ const TrackingSchema = new mongoose.Schema({
   gmailThreadId: { type: String, default: null, index: true },
   smtpMessageId: { type: String, default: null },
 
-  status: { type: String, enum: ['sending', 'sent'], default: 'sending' },
+  // 'draft' = created when a Gmail compose window opens, becomes 'sent' when the user clicks Send
+  status: { type: String, enum: ['draft', 'sending', 'sent'], default: 'sending' },
+  source: { type: String, enum: ['campaign', 'gmail'], default: 'campaign' },
+  recipients: { type: [String], default: [] },         // all To/Cc/Bcc for emails written in Gmail
+  expiresAt: { type: Date, default: null },            // drafts that are never sent are removed
   sentAt: { type: Date, default: Date.now },
 
   openCount: { type: Number, default: 0 },
@@ -39,5 +43,8 @@ const TrackingSchema = new mongoose.Schema({
   // While the sender views their own sent email in Gmail, opens are ignored
   selfUntil: { type: Date, default: null }
 }, { timestamps: true });
+
+// MongoDB removes a document once expiresAt has passed (only set on unsent drafts)
+TrackingSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 module.exports = mongoose.models.Tracking || mongoose.model('Tracking', TrackingSchema);
