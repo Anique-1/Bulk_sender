@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { getOAuth2Client, SCOPES } = require('../config/googleAuth');
 const { saveAccount, saveManualAccount, listAccountsAsync, deleteAccount } = require('../services/tokenService');
-const { verifySmtpCredentials } = require('../services/mailerService');
+const { connectSmtp } = require('../services/mailerService');
 
 const escapeHtml = (v) => String(v == null ? '' : v)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -16,36 +16,36 @@ router.post('/manual', async (req, res) => {
   const { email, name, appPassword, host, port } = req.body;
   const profileId = req.headers['x-profile-id'] || null;
 
-  if (!email || !email.includes('@')) {
-    return res.status(400).json({ success: false, error: 'Valid email address is required' });
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
+    return res.status(400).json({ success: false, error: 'Please enter a valid email address.' });
   }
-
-  if (!appPassword || appPassword.trim().length < 4) {
-    return res.status(400).json({ success: false, error: 'Password or App Password is required' });
+  if (!appPassword || String(appPassword).trim().length < 4) {
+    return res.status(400).json({ success: false, error: 'Please enter the mailbox password (or a Gmail App Password).' });
   }
 
   try {
-    // 1. Verify SMTP credentials with SMTP server (default smtp.gmail.com:465)
-    await verifySmtpCredentials({
-      host: host || 'smtp.gmail.com',
-      port: port ? parseInt(port, 10) : 465,
-      user: email,
-      pass: appPassword
+    // Finds the right server/port (auto-detected when host is empty) and checks the login
+    const smtp = await connectSmtp({
+      email: String(email).trim(),
+      pass: appPassword,
+      host: host ? String(host).trim() : '',
+      port: port ? parseInt(port, 10) : null
     });
 
-    // 2. Save account in local store, scoped to this Chrome profile
     const account = await saveManualAccount({
       email,
       name,
-      appPassword,
-      host,
-      port,
+      appPassword: smtp.pass,
+      host: smtp.host,
+      port: smtp.port,
+      secure: smtp.secure,
       profileId
     });
 
     res.json({
       success: true,
-      message: `Business Gmail ${email} connected successfully!`,
+      message: `${account.email} connected via ${smtp.host}:${smtp.port}${smtp.provider ? ` (${smtp.provider})` : ''}.`,
+      smtp: { host: smtp.host, port: smtp.port, provider: smtp.provider || null },
       account: {
         id: account.id,
         type: account.type,
@@ -55,10 +55,10 @@ router.post('/manual', async (req, res) => {
       }
     });
   } catch (err) {
-    console.error('Error verifying manual Gmail account:', err.message);
+    console.error('Error verifying SMTP account:', err.message);
     res.status(400).json({
       success: false,
-      error: `Authentication failed: ${err.message}. Please verify your Gmail address and 16-character App Password.`
+      error: err.userFacing ? err.message : `Could not connect: ${err.message}`
     });
   }
 });

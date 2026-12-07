@@ -155,7 +155,8 @@ async function saveAccount(profile, tokens, profileId) {
  */
 async function saveManualAccount({ email, name, appPassword, host, port, secure, profileId }) {
   const cleanEmail = cleanEmailOf(email);
-  const cleanPass = appPassword ? appPassword.replace(/\s+/g, '').trim() : '';
+  // Already normalised by connectSmtp (Gmail App Password spaces removed, other passwords kept as typed)
+  const cleanPass = appPassword || '';
   const existing = await getAccountAsync(cleanEmail, profileId);
   const smtpPort = port ? parseInt(port, 10) : 465;
 

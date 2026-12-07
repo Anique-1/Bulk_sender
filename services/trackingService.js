@@ -158,8 +158,22 @@ function toSummary(doc) {
     lastOpenAt: doc.lastOpenAt,
     opens: (doc.opens || []).slice(-10).reverse(),
     clickCount: doc.clickCount || 0,
-    clicks: (doc.clicks || []).slice(-10).reverse()
+    clicks: (doc.clicks || []).slice(-10).reverse(),
+    clickLinks: clickLinksOf(doc.clicks || [])
   };
+}
+
+/** How many times each link was clicked (from the last 50 clicks), most-clicked first */
+function clickLinksOf(clicks) {
+  const byUrl = new Map();
+  for (const c of clicks) {
+    if (!c || !c.url) continue;
+    const entry = byUrl.get(c.url) || { url: c.url, count: 0, lastAt: null };
+    entry.count++;
+    if (!entry.lastAt || new Date(c.at) > new Date(entry.lastAt)) entry.lastAt = c.at;
+    byUrl.set(c.url, entry);
+  }
+  return [...byUrl.values()].sort((a, b) => b.count - a.count || new Date(b.lastAt) - new Date(a.lastAt)).slice(0, 10);
 }
 
 module.exports = {
