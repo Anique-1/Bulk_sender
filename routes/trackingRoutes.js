@@ -57,9 +57,37 @@ const apiRouter = express.Router();
  * the same sender account connected (so emails sent from the web app also show in Gmail
  * when the extension is connected to that Gmail account).
  */
+// Connected accounts per browser profile, remembered briefly so every check-mark lookup
+// doesn't re-read the account list (Gmail asks often).
+const ownedCache = new Map(); // profileId -> { emails: Set, at }
+const OWNED_TTL_MS = 60 * 1000;
+
+async function ownedEmails(profileId) {
+  const hit = ownedCache.get(profileId);
+  if (hit && Date.now() - hit.at < OWNED_TTL_MS) return hit.emails;
+  const emails = new Set((await listAccountsAsync(profileId)).map(a => a.email.toLowerCase()));
+  ownedCache.set(profileId, { emails, at: Date.now() });
+  if (ownedCache.size > 5000) ownedCache.delete(ownedCache.keys().next().value);
+  return emails;
+}
+
 async function ownershipChecker(profileId) {
-  const ownEmails = new Set((await listAccountsAsync(profileId)).map(a => a.email.toLowerCase()));
+  const ownEmails = await ownedEmails(profileId);
   return (doc) => doc.profileId === profileId || ownEmails.has((doc.senderEmail || '').toLowerCase());
+}
+
+/** Group tracked emails by Gmail conversation (a thread can hold several tracked emails) */
+function groupByThread(docs, isOwner) {
+  const threads = {};
+  for (const doc of docs) {
+    if (!doc.gmailThreadId || !isOwner(doc)) continue;
+    const t = threads[doc.gmailThreadId] || (threads[doc.gmailThreadId] = { emails: [], openCount: 0, clickCount: 0 });
+    const summary = toSummary(doc);
+    t.emails.push(summary);
+    t.openCount += summary.openCount;
+    t.clickCount += summary.clickCount;
+  }
+  return threads;
 }
 
 apiRouter.use((req, res, next) => {
@@ -110,6 +138,25 @@ apiRouter.post('/self', async (req, res) => {
     const isOwner = await ownershipChecker(req.profileId);
     const updated = await markSelfView(trackIds, async (doc) => isOwner(doc) && doc.senderEmail === viewerEmail);
     res.json({ success: true, updated });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * GET /api/tracking/sent?email=&limit=500
+ * Everything the extension needs to draw check marks for this Gmail account in ONE request
+ * (fetched when Gmail opens and cached in the browser, so ticks show instantly).
+ */
+apiRouter.get('/sent', async (req, res) => {
+  try {
+    const email = String(req.query.email || '').toLowerCase().trim();
+    const limit = Math.min(1000, Math.max(1, parseInt(req.query.limit, 10) || 500));
+    const isOwner = await ownershipChecker(req.profileId);
+    if (!email || !isOwner({ senderEmail: email })) return res.json({ success: true, threads: {} });
+    const docs = await Tracking.find({ senderEmail: email, status: 'sent', gmailThreadId: { $ne: null } })
+      .sort({ sentAt: -1 }).limit(limit).lean();
+    res.json({ success: true, threads: groupByThread(docs, isOwner), serverTime: new Date().toISOString() });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

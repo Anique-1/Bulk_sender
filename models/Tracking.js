@@ -46,5 +46,7 @@ const TrackingSchema = new mongoose.Schema({
 
 // MongoDB removes a document once expiresAt has passed (only set on unsent drafts)
 TrackingSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+// Fast "all tracked emails of this sender" lookups for the Gmail check marks
+TrackingSchema.index({ senderEmail: 1, status: 1, sentAt: -1 });
 
 module.exports = mongoose.models.Tracking || mongoose.model('Tracking', TrackingSchema);
