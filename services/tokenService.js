@@ -183,8 +183,25 @@ async function saveManualAccount({ email, name, appPassword, host, port, secure,
   return accountData;
 }
 
+const SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send';
+
+/**
+ * True when this account is allowed to send. Google's consent screen lets people untick
+ * "Send email on your behalf" — the account then connects but every send fails with
+ * "Request had insufficient authentication scopes".
+ */
+function canSend(a) {
+  if (!a) return false;
+  const type = a.type || (a.smtp ? 'smtp' : 'oauth');
+  if (type === 'smtp') return true;
+  const scope = a.tokens && a.tokens.scope;
+  if (!scope) return true; // very old records didn't store the scope — let the send decide
+  return String(scope).split(/\s+/).includes(SEND_SCOPE);
+}
+
 function toPublicAccount(a) {
   return {
+    needsReconnect: !canSend(a),
     id: a.id,
     type: a.type || (a.smtp ? 'smtp' : 'oauth'),
     email: a.email,
@@ -389,5 +406,7 @@ module.exports = {
   deleteAccount,
   getAuthenticatedClient,
   getUsageStats,
-  incrementSentCount
+  incrementSentCount,
+  canSend,
+  SEND_SCOPE
 };

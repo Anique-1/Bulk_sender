@@ -4,7 +4,7 @@ const queueService = require('../services/queueService');
 const Campaign = require('../models/Campaign');
 const Tracking = require('../models/Tracking');
 const { getIsConnected } = require('../config/db');
-const { getAccountAsync, listAccountsAsync } = require('../services/tokenService');
+const { getAccountAsync, listAccountsAsync, canSend } = require('../services/tokenService');
 
 const MAX_RECIPIENTS = 10000;
 
@@ -47,6 +47,13 @@ router.post('/start', async (req, res) => {
     const account = await getAccountAsync(cleanSender, profileId);
     if (!account) {
       return res.status(403).json({ success: false, error: `Sender ${cleanSender} is not connected in this browser. Please connect it in step 1.` });
+    }
+    if (!canSend(account)) {
+      return res.status(403).json({
+        success: false,
+        needsReconnect: true,
+        error: `${cleanSender} is connected without permission to send email. Remove it, connect it again with Google and tick "Send email on your behalf".`
+      });
     }
 
     const job = queueService.createCampaign({

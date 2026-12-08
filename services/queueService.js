@@ -1,4 +1,23 @@
 const { EventEmitter } = require('events');
+
+/**
+ * Errors that will fail for EVERY recipient (account permission / login problems).
+ * When one happens the campaign stops right away instead of failing the whole list.
+ */
+function accountProblem(err, message) {
+  const status = err && (err.code || (err.response && err.response.status));
+  const text = `${message || ''} ${(err && err.message) || ''}`.toLowerCase();
+  if (text.includes('insufficient authentication scopes') || text.includes('insufficientpermissions') || text.includes('insufficient permission')) {
+    return 'This Gmail account was connected without permission to send email. Remove it, connect it again with Google and tick "Send email on your behalf".';
+  }
+  if (text.includes('invalid_grant') || text.includes('token has been expired or revoked') || status === 401 || status === '401') {
+    return 'Google signed this Gmail account out (access expired or was removed). Remove it and connect it again.';
+  }
+  if (text.includes('invalid login') || text.includes('authentication failed') || text.includes('username and password not accepted') || status === 'EAUTH') {
+    return 'The email server rejected the password for this account. Remove it and connect it again with the correct password.';
+  }
+  return null;
+}
 const { v4: uuidv4 } = require('uuid');
 const { sendGmailMessage, prepareAttachments } = require('./gmailService');
 const { incrementSentCount } = require('./tokenService');
@@ -11,6 +30,23 @@ const DELAY_MS = 3000;                 // Safe 3s interval between emails
 const JOB_RETENTION_MS = 6 * 60 * 60 * 1000; // Finished jobs stay in memory for 6h
 
 const sleep = (ms) => new Promise(res => setTimeout(res, ms));
+
+/** Plain-text version of an HTML email: keeps lines, list items, table rows and link targets */
+function htmlToText(html) {
+  return String(html || '')
+    .replace(/<a\b[^>]*href="(https?:[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (m, href, text) => {
+      const label = text.replace(/<[^>]*>/g, '').trim();
+      return label && label !== href ? `${label} (${href})` : href;
+    })
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h[1-6]|blockquote|tr|table)>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '• ').replace(/<\/li>/gi, '\n')
+    .replace(/<\/(td|th)>/gi, '\t')
+    .replace(/<[^>]*>?/gm, '')
+    .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
+    .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 class CampaignQueueService extends EventEmitter {
   constructor() {
@@ -172,8 +208,13 @@ class CampaignQueueService extends EventEmitter {
           const personalizedSubject = this.replacePlaceholders(job.subjectTemplate, recipient);
           const personalizedBody = this.replacePlaceholders(job.bodyTemplate, recipient, true);
 
+          // Gmail's default look (Arial 14px) so tables, lists and text match a normal Gmail email
+          const styledBody = /^\s*<div style="font-family/i.test(personalizedBody)
+            ? personalizedBody
+            : `<div style="font-family: Arial, Helvetica, sans-serif; font-size: 14px; line-height: 1.5; color: #222222">${personalizedBody}</div>`;
+
           // Open / click tracking: invisible pixel + tracked links (needs MongoDB)
-          let htmlBody = personalizedBody;
+          let htmlBody = styledBody;
           if ((job.trackOpens || job.trackClicks) && getIsConnected()) {
             try {
               trackId = newTrackId();
@@ -187,12 +228,12 @@ class CampaignQueueService extends EventEmitter {
                 subject: personalizedSubject,
                 status: 'sending'
               });
-              htmlBody = injectTracking(personalizedBody, trackId, { opens: job.trackOpens, clicks: job.trackClicks });
+              htmlBody = injectTracking(styledBody, trackId, { opens: job.trackOpens, clicks: job.trackClicks });
               logEntry.trackId = trackId;
             } catch (trackErr) {
               console.warn('[QueueService] Tracking disabled for this email:', trackErr.message);
               trackId = null;
-              htmlBody = personalizedBody;
+              htmlBody = styledBody;
             }
           }
 
@@ -201,10 +242,7 @@ class CampaignQueueService extends EventEmitter {
             toEmail: recipient.email,
             subject: personalizedSubject,
             htmlBody,
-            textBody: personalizedBody
-              .replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n\n').replace(/<[^>]*>?/gm, '')
-              .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
-              .trim(),
+            textBody: htmlToText(personalizedBody),
             attachments: job.preparedAttachments,
             profileId: job.profileId
           });
@@ -233,6 +271,14 @@ class CampaignQueueService extends EventEmitter {
           if (typeof logEntry.error !== 'string') logEntry.error = JSON.stringify(logEntry.error);
           console.error(`[QueueService] ✗ Failed to send to ${recipient.email}:`, logEntry.error);
           if (trackId) Tracking.deleteOne({ trackId }).catch(() => {});
+
+          const problem = accountProblem(err, logEntry.error);
+          if (problem) {
+            logEntry.error = problem;
+            job.error = problem;
+            job.status = 'stopped';
+            console.error(`[QueueService] Campaign ${jobId} stopped: ${problem}`);
+          }
         }
 
         job.logs.push(logEntry);

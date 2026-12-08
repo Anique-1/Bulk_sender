@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { getOAuth2Client, SCOPES } = require('../config/googleAuth');
-const { saveAccount, saveManualAccount, listAccountsAsync, deleteAccount } = require('../services/tokenService');
+const { saveAccount, saveManualAccount, listAccountsAsync, deleteAccount, canSend } = require('../services/tokenService');
 const { connectSmtp } = require('../services/mailerService');
 
 const escapeHtml = (v) => String(v == null ? '' : v)
@@ -162,6 +162,43 @@ router.get('/google/callback', async (req, res) => {
       url: 'https://www.googleapis.com/oauth2/v2/userinfo'
     });
     const profile = userRes.data;
+
+    // Google's consent screen lets people untick "Send email on your behalf".
+    // Without it every send fails with "insufficient authentication scopes", so don't save the account.
+    if (!canSend({ type: 'oauth', tokens })) {
+      console.warn(`[OAuth] ${profile.email} connected WITHOUT gmail.send (granted: ${tokens.scope})`);
+      const retryUrl = `/api/auth/google${profileId ? `?profileId=${encodeURIComponent(profileId)}` : ''}`;
+      return res.status(400).send(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>Permission needed to send</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+          body { font-family: 'DM Sans', -apple-system, 'Segoe UI', sans-serif; background: #FFF8EF; color: #26213F; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 16px; box-sizing: border-box; }
+          .card { background: #fff; padding: 2.25rem 2rem; border-radius: 18px; border: 2px solid #26213F; box-shadow: 5px 5px 0 #26213F; max-width: 460px; }
+          h2 { color: #E5484D; margin: 0 0 0.6rem; }
+          p, li { color: #5E5A78; font-size: 0.95rem; line-height: 1.55; }
+          b { color: #26213F; }
+          a.btn { display: inline-block; margin-top: 0.75rem; background: #FFD84D; color: #26213F; font-weight: 700; text-decoration: none; padding: 10px 18px; border-radius: 12px; border: 2px solid #26213F; box-shadow: 3px 3px 0 #26213F; }
+        </style>
+      </head>
+      <body>
+        <div class="card">
+          <h2>Sending wasn't allowed</h2>
+          <p><b>${escapeHtml(profile.email)}</b> was not connected, because Google didn't give SendEO permission to send email.</p>
+          <ol>
+            <li>Click <b>Try again</b> below and pick the same Google account.</li>
+            <li>On the Google screen, <b>tick the box "Send email on your behalf"</b> (or click "Select all").</li>
+            <li>Click <b>Continue</b>.</li>
+          </ol>
+          <p>SendEO can't read your inbox. It only sends the emails you write.</p>
+          <a class="btn" href="${escapeHtml(retryUrl)}">Try again</a>
+        </div>
+      </body>
+      </html>
+    `);
+    }
 
     // Save account & tokens scoped to the profileId
     await saveAccount(profile, tokens, profileId);
