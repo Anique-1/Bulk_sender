@@ -9,7 +9,12 @@ const Tracking = require('../models/Tracking');
 
 const MAX_EVENTS = 50;
 const DUPLICATE_WINDOW_MS = 30 * 1000;   // the same proxy often fetches twice in a row
-const SELF_WINDOW_MS = 2 * 60 * 1000;    // ignore opens while the sender looks at their own email
+// When the sender views their own email in Gmail, Gmail's image proxy fetches the pixel within a few
+// seconds. Only opens that close to the sender's view are treated as the sender. (This used to be
+// 2 minutes each way, and every refresh restarted it, which swallowed real recipient opens.)
+const SELF_WINDOW_MS = 20 * 1000;
+// Security scanners / Apple Mail Privacy Protection fetch images seconds after delivery, no human is that fast
+const PREFETCH_WINDOW_MS = Number(process.env.TRACK_PREFETCH_MS || 8000);
 
 function baseUrl() {
   return (process.env.PUBLIC_API_URL || process.env.RENDER_EXTERNAL_URL || 'https://bulk-sender-yqev.onrender.com')
@@ -79,17 +84,20 @@ function detectClient(userAgent = '') {
 }
 
 async function recordOpen(trackId, userAgent) {
-  const doc = await Tracking.findOne({ trackId }).select('selfUntil lastOpenAt status').lean();
+  const doc = await Tracking.findOne({ trackId }).select('selfUntil lastOpenAt status sentAt').lean();
   if (!doc || doc.status === 'draft') return;  // drafts are never opened by recipients
   const now = new Date();
-  if (doc.selfUntil && doc.selfUntil > now) return;                                 // sender viewing own email
+  const via = detectClient(userAgent);
+  if (doc.status === 'sending') return;                                             // still being delivered: scanner
+  if (doc.sentAt && now - new Date(doc.sentAt) < PREFETCH_WINDOW_MS) return;        // automatic prefetch, not a person
+  if (via === 'gmail' && doc.selfUntil && doc.selfUntil > now) return;              // sender viewing own email (Gmail proxy)
   if (doc.lastOpenAt && now - new Date(doc.lastOpenAt) < DUPLICATE_WINDOW_MS) return; // duplicate fetch
 
   await Tracking.updateOne({ trackId }, {
     $inc: { openCount: 1 },
     $set: { lastOpenAt: now },
     $min: { firstOpenAt: now },
-    $push: { opens: { $each: [{ at: now, via: detectClient(userAgent) }], $slice: -MAX_EVENTS } }
+    $push: { opens: { $each: [{ at: now, via }], $slice: -MAX_EVENTS } }
   });
   // $min ignores null, so set firstOpenAt explicitly the first time
   await Tracking.updateOne({ trackId, firstOpenAt: null }, { $set: { firstOpenAt: now } });
@@ -116,7 +124,7 @@ async function recordClick(trackId, url, userAgent) {
 
 /**
  * The extension saw the sender looking at their own sent email in Gmail:
- * remove opens from the last 2 minutes (they were the sender) and ignore the next 2 minutes.
+ * remove Gmail-proxy opens from the last 20 seconds (that was the sender) and ignore the next 20 seconds.
  */
 async function markSelfView(trackIds, isOwner) {
   const now = Date.now();
@@ -125,7 +133,8 @@ async function markSelfView(trackIds, isOwner) {
   let changed = 0;
   for (const doc of docs) {
     if (!(await isOwner(doc))) continue;
-    const keep = doc.opens.filter(o => o.at < since);
+    // Only Gmail-proxy opens can be the sender's own Gmail; Outlook/iPhone opens are the recipient
+    const keep = doc.opens.filter(o => o.at < since || (o.via && o.via !== 'gmail' && o.via !== 'click'));
     const removed = doc.opens.length - keep.length;
     if (removed > 0) {
       doc.opens = keep;
